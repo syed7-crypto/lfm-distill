@@ -1,26 +1,56 @@
 import json
 import os
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Literal, Union
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-if not OPENROUTER_API_KEY:
-    raise RuntimeError("Missing OPENROUTER_API_KEY in .env")
+PRIMARY_PROVIDER = os.getenv("LLM_PROVIDER", "openrouter").strip().casefold()
+PROVIDER_SETTINGS = {
+    "openrouter": {
+        "api_key": os.getenv("OPENROUTER_API_KEY"),
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "nvidia/nemotron-3.5-lightning:free",
+        "extra_body": {"provider": {"enforce_distillable_text": True}},
+    },
+    "freellmapi": {
+        "api_key": os.getenv("FREELLMAPI_KEY"),
+        "base_url": os.getenv("FREELLMAPI_BASE_URL", "http://localhost:3001/v1"),
+        "model": os.getenv("FREELLMAPI_MODEL", "auto"),
+    },
+}
+if PRIMARY_PROVIDER not in PROVIDER_SETTINGS:
+    raise ValueError("LLM_PROVIDER must be either 'openrouter' or 'freellmapi'")
+if not PROVIDER_SETTINGS[PRIMARY_PROVIDER]["api_key"]:
+    key_name = "OPENROUTER_API_KEY" if PRIMARY_PROVIDER == "openrouter" else "FREELLMAPI_KEY"
+    raise RuntimeError(f"Missing {key_name} in .env")
 
-client = OpenAI(
-    api_key=OPENROUTER_API_KEY,
-    base_url="https://openrouter.ai/api/v1",
-)
+PROVIDER_ORDER = [PRIMARY_PROVIDER]
+FALLBACK_PROVIDER = "freellmapi" if PRIMARY_PROVIDER == "openrouter" else "openrouter"
+if PROVIDER_SETTINGS[FALLBACK_PROVIDER]["api_key"]:
+    PROVIDER_ORDER.append(FALLBACK_PROVIDER)
 
-# Update model ID if needed from OpenRouter's free distillable models
-TEACHER_MODEL = "nvidia/nemotron-3.5-lightning:free"
+CLIENTS = {
+    provider: OpenAI(
+        api_key=settings["api_key"],
+        base_url=settings["base_url"],
+        max_retries=0,
+        timeout=60.0,
+    )
+    for provider, settings in PROVIDER_SETTINGS.items()
+    if settings["api_key"]
+}
+
+RETRY_BASE_SECONDS = 5
+MAX_RETRY_SECONDS = 300
+MAX_PRIMARY_RETRIES = 3
 OUTPUT_FILE = Path("dataset.jsonl")
 
 
@@ -163,6 +193,37 @@ def normalize_prompt(prompt: str) -> str:
     return prompt.strip().casefold()
 
 
+def is_retryable_api_error(exc: APIError) -> bool:
+    if isinstance(exc, APIConnectionError):
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code in {408, 409, 429} or exc.status_code >= 500
+    return False
+
+
+def retry_delay_seconds(exc: APIError, retry_number: int) -> float:
+    if isinstance(exc, APIStatusError):
+        retry_after = exc.response.headers.get("retry-after")
+        if retry_after:
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    delay = 0
+            else:
+                return min(max(delay, 1), MAX_RETRY_SECONDS)
+            if delay > 0:
+                return min(max(delay, 1), MAX_RETRY_SECONDS)
+
+    exponent = min(retry_number - 1, 10)
+    return min(RETRY_BASE_SECONDS * (2 ** exponent), MAX_RETRY_SECONDS)
+
+
 def load_existing_prompts(path: Path = OUTPUT_FILE) -> set[str]:
     prompts: set[str] = set()
     if not path.exists():
@@ -185,16 +246,52 @@ def load_existing_prompts(path: Path = OUTPUT_FILE) -> set[str]:
     return prompts
 
 
+def request_completion(provider: str, seed_instruction: str):
+    retry_number = 0
+    while True:
+        try:
+            settings = PROVIDER_SETTINGS[provider]
+            request_options = {
+                "model": settings["model"],
+                "temperature": 0.7,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": seed_instruction},
+                ],
+            }
+            if "extra_body" in settings:
+                request_options["extra_body"] = settings["extra_body"]
+            return CLIENTS[provider].chat.completions.create(**request_options)
+        except APIError as exc:
+            if not is_retryable_api_error(exc):
+                raise
+            retry_number += 1
+            if (
+                provider == PRIMARY_PROVIDER
+                and len(PROVIDER_ORDER) > 1
+                and retry_number >= MAX_PRIMARY_RETRIES
+            ):
+                raise
+            delay = retry_delay_seconds(exc, retry_number)
+            print(
+                f"[WARN] Temporary {provider} API error: {exc}. "
+                f"Retrying in {delay:g}s (retry {retry_number})."
+            )
+            time.sleep(delay)
+
+
 def generate_one(seed_instruction: str) -> dict | None:
-    response = client.chat.completions.create(
-        model=TEACHER_MODEL,
-        temperature=0.7,
-        extra_body={"provider": {"enforce_distillable_text": True}},
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": seed_instruction},
-        ],
-    )
+    response = None
+    for index, provider in enumerate(PROVIDER_ORDER):
+        try:
+            response = request_completion(provider, seed_instruction)
+            break
+        except APIError as exc:
+            if index == len(PROVIDER_ORDER) - 1:
+                raise
+            next_provider = PROVIDER_ORDER[index + 1]
+            print(f"[WARN] {provider} API failed: {exc}. Falling back to {next_provider}.")
+
     raw_content = response.choices[0].message.content or ""
     cleaned = strip_fences(raw_content)
 
@@ -219,9 +316,9 @@ def main(target_valid_rows: int = 100) -> None:
             attempts += 1
             try:
                 row = generate_one(seed)
-            except Exception as exc:
-                print(f"[WARN] API error on attempt {attempts}: {exc}")
-                time.sleep(3)
+            except APIError as exc:
+                print(f"[WARN] API providers failed on attempt {attempts}: {exc}")
+                time.sleep(RETRY_BASE_SECONDS)
                 continue
 
             if row is not None:
