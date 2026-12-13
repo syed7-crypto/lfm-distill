@@ -207,7 +207,7 @@ def generate_one(seed_instruction: str) -> dict | None:
         return None
 
 
-def main(target_valid_rows: int = 10) -> None:
+def main(target_valid_rows: int = 100) -> None:
     saved = 0
     attempts = 0
     max_attempts = target_valid_rows * 4
@@ -243,4 +243,4 @@ def main(target_valid_rows: int = 10) -> None:
 
 
 if __name__ == "__main__":
-    main(target_valid_rows=10)
+    main(target_valid_rows=1000)
