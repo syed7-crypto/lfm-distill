@@ -108,6 +108,42 @@ SAMPLE_SEEDS = [
 
     # Verification and regression prevention
     "Create a task where an existing bug has no regression test. The assistant must reproduce the issue, fix it and add a focused pytest test.",
+
+    #Git and repository operations
+    "Create a task where the assistant must inspect git status and recent commits before modifying a file.",
+    "Create a task where a developer accidentally modified unrelated files. The assistant must identify the intended changes without discarding unrelated work.",
+    "Create a task where a Python bug fix must be implemented on an existing feature branch and verified using git diff.",
+    "Create a task where a merge conflict affects a Python function. The assistant must inspect both versions before resolving it.",
+
+    #Python project structure and dependencies
+    "Create a task where a Python application fails because a module import path is incorrect. The assistant must inspect the project structure.",
+    "Create a task where a dependency is missing from requirements.txt or pyproject.toml and the application cannot start.",
+    "Create a task where two modules import each other and cause a circular import error. The assistant must investigate the dependency structure.",
+    "Create a task where a function works when executed directly but fails when imported from another module.",
+
+    #HTTP, APIs and external services
+    "Create a task where an API request fails with an HTTP error status. The assistant must inspect the request and response handling.",
+    "Create a task where an API client does not correctly handle connection timeouts and needs a targeted fix.",
+    "Create a task where an API response contains unexpected JSON data and the assistant must add appropriate validation.",
+    "Create a task where an API client needs retry handling for temporary server errors without retrying permanent client errors.",
+
+    #Advanced testing
+    "Create a task where a test passes individually but fails when the complete pytest suite runs because of shared state.",
+    "Create a task where a Python function depends on an external service and the assistant must use mocking to write an isolated unit test.",
+    "Create a task where a pytest fixture is incorrectly scoped and causes tests to interfere with each other.",
+    "Create a task where an existing test passes despite an underlying bug. The assistant must investigate and improve the test.",
+
+    #Filesystem and subprocess operations
+    "Create a task where a Python script incorrectly handles relative and absolute file paths.",
+    "Create a task where a subprocess command fails and the assistant must inspect its arguments, return code and stderr.",
+    "Create a task where a file-writing operation can accidentally overwrite existing data. The assistant must inspect the behaviour and implement a safer solution.",
+
+    #Tool-use decisions and recovery
+    "Create a task where the assistant can answer a Python question directly without using any tools. Demonstrate why unnecessary tool calls should be avoided.",
+    "Create a task where the first file search returns no results. The assistant must try a more appropriate search strategy.",
+    "Create a task where a test command fails because the required dependency is unavailable. The assistant must identify the environmental issue instead of claiming the code is broken.",
+    "Create a task where the assistant must inspect multiple files before deciding which file needs modification.",
+    "Create a task where the requested change could affect unrelated functionality. The assistant must inspect dependencies and tests before editing.",
 ]
 
 
