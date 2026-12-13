@@ -22,15 +22,15 @@ PROVIDER_SETTINGS = {
     },
     "freellmapi": {
         "api_key": os.getenv("FREELLMAPI_KEY"),
-        "base_url": os.getenv("FREELLMAPI_BASE_URL", "http://localhost:3001/v1"),
-        "model": os.getenv("FREELLMAPI_MODEL", "auto"),
+        "base_url": os.getenv("FREELLMAPI_BASE_URL", "https://freellmapi-instance.onrender.com/v1"),
+        "model": os.getenv("FREELLMAPI_MODEL", "nvidia/nemotron-3.5-lightning:free"),
     },
 }
 if PRIMARY_PROVIDER not in PROVIDER_SETTINGS:
     raise ValueError("LLM_PROVIDER must be either 'openrouter' or 'freellmapi'")
 if not PROVIDER_SETTINGS[PRIMARY_PROVIDER]["api_key"]:
     key_name = "OPENROUTER_API_KEY" if PRIMARY_PROVIDER == "openrouter" else "FREELLMAPI_KEY"
-    raise RuntimeError(f"Missing {key_name} in .env")
+    raise RuntimeError(f"Missing {key_name}; set it in the environment or .env file")
 
 PROVIDER_ORDER = [PRIMARY_PROVIDER]
 FALLBACK_PROVIDER = "freellmapi" if PRIMARY_PROVIDER == "openrouter" else "openrouter"
@@ -51,7 +51,7 @@ CLIENTS = {
 RETRY_BASE_SECONDS = 5
 MAX_RETRY_SECONDS = 300
 MAX_PRIMARY_RETRIES = 3
-OUTPUT_FILE = Path("dataset.jsonl")
+OUTPUT_FILE = Path(os.getenv("DATASET_PATH", "dataset.jsonl").strip() or "dataset.jsonl")
 
 
 class ReadFileArgs(BaseModel):
@@ -309,6 +309,7 @@ def main(target_valid_rows: int = 100) -> None:
     attempts = 0
     max_attempts = target_valid_rows * 4
     existing_prompts = load_existing_prompts()
+    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     with OUTPUT_FILE.open("a", encoding="utf-8") as f:
         while saved < target_valid_rows and attempts < max_attempts:

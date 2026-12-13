@@ -1,0 +1,24 @@
+services:
+  - type: worker
+    name: lfm-distill-generator
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python generate_data.py
+    disk:
+      name: lfm-distill-dataset
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: LLM_PROVIDER
+        value: openrouter
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: FREELLMAPI_KEY
+        sync: false
+      - key: FREELLMAPI_BASE_URL
+        sync: false
+      - key: FREELLMAPI_MODEL
+        value: auto
+      - key: DATASET_PATH
+        value: /var/data/dataset.jsonl
