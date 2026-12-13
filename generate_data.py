@@ -83,10 +83,31 @@ Keep "thought" brief (1-3 sentences) and make the scenario realistic for Python 
 """
 
 SAMPLE_SEEDS = [
-    "Create a Python bug-fix task where a function fails on an empty list and needs reading the file first.",
-    "Create a task where a developer searches a codebase for a missing import or helper function.",
-    "Create a task where a test fails and the assistant runs pytest first to inspect the failure.",
-    "Create a task where the assistant applies a clean targeted edit to fix a CLI flag or error message.",
+    # Edge cases and unexpected input
+    "Create a Python bug-fix task where a function crashes on an empty list. The assistant must inspect the implementation before fixing it.",
+    "Create a task where a JSON configuration is missing an expected key and a Python script raises a KeyError.",
+    "Create a task where a function receives None instead of a valid string and fails with a TypeError.",
+    "Create a task involving an empty or malformed YAML configuration that causes a Python application to fail during startup.",
+
+    # Tracebacks and test failures
+    "Create a task where a Python script crashes with FileNotFoundError. The assistant must inspect the file-handling logic before making a targeted fix.",
+    "Create a task where pytest reports an assertion failure. The assistant must run the relevant test, inspect the failure and fix the underlying issue.",
+    "Create a task where a CLI application exits with a non-zero status because an invalid argument is not handled correctly.",
+    "Create a task where an off-by-one error causes a Python function to return an incorrect slice of a list.",
+
+    # Codebase exploration
+    "Create a task where a developer needs to find where a helper function is defined before modifying its behaviour.",
+    "Create a task where a Python module references a missing import. The assistant must search the codebase to determine whether the symbol exists elsewhere.",
+    "Create a task where a developer needs to understand how a YAML configuration file is loaded and validated before changing its schema.",
+
+    # Targeted modifications
+    "Create a task where a CLI tool has an incorrect default argument. The assistant must inspect the argument parser and make a minimal edit.",
+    "Create a task where an error message is misleading. The assistant must locate the message, understand its context and update it without changing unrelated behaviour.",
+    "Create a task where a Python function handles environment variables incorrectly when a variable is empty or missing.",
+    "Create a task where an API response is converted into JSON but fails when an optional field is absent. The assistant must fix the handling and add a regression test.",
+
+    # Verification and regression prevention
+    "Create a task where an existing bug has no regression test. The assistant must reproduce the issue, fix it and add a focused pytest test.",
 ]
 
 
@@ -100,6 +121,32 @@ def strip_fences(text: str) -> str:
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
     return cleaned
+
+
+def normalize_prompt(prompt: str) -> str:
+    return prompt.strip().casefold()
+
+
+def load_existing_prompts(path: Path = OUTPUT_FILE) -> set[str]:
+    prompts: set[str] = set()
+    if not path.exists():
+        return prompts
+
+    with path.open("r", encoding="utf-8") as f:
+        for line_number, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(f"[WARN] Skipping malformed JSON in {path} at line {line_number}: {exc}")
+                continue
+
+            prompt = row.get("prompt") if isinstance(row, dict) else None
+            if isinstance(prompt, str):
+                prompts.add(normalize_prompt(prompt))
+
+    return prompts
 
 
 def generate_one(seed_instruction: str) -> dict | None:
@@ -128,6 +175,7 @@ def main(target_valid_rows: int = 10) -> None:
     saved = 0
     attempts = 0
     max_attempts = target_valid_rows * 4
+    existing_prompts = load_existing_prompts()
 
     with OUTPUT_FILE.open("a", encoding="utf-8") as f:
         while saved < target_valid_rows and attempts < max_attempts:
@@ -141,8 +189,15 @@ def main(target_valid_rows: int = 10) -> None:
                 continue
 
             if row is not None:
+                normalized_prompt = normalize_prompt(row["prompt"])
+                if normalized_prompt in existing_prompts:
+                    print(f"[SKIP] Duplicate prompt: {row['prompt']}")
+                    time.sleep(1.5)
+                    continue
+
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 f.flush()
+                existing_prompts.add(normalized_prompt)
                 saved += 1
                 print(f"[SAVED {saved}/{target_valid_rows}] -> {row['tool_call']['name']}")
 
