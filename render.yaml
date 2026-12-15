@@ -1,14 +1,9 @@
 services:
-  - type: worker
+  - type: web
     name: lfm-distill-generator
     runtime: python
-    plan: starter
     buildCommand: pip install -r requirements.txt
-    startCommand: python generate_data.py
-    disk:
-      name: lfm-distill-dataset
-      mountPath: /var/data
-      sizeGB: 1
+    startCommand: python generate_data.py --web
     envVars:
       - key: LLM_PROVIDER
         value: openrouter
@@ -19,6 +14,4 @@ services:
       - key: FREELLMAPI_BASE_URL
         sync: false
       - key: FREELLMAPI_MODEL
-        value: auto
-      - key: DATASET_PATH
-        value: /var/data/dataset.jsonl
+        value: nvidia/nemotron-3.5-lightning:free

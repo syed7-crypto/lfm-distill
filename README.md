@@ -17,12 +17,13 @@ a different output file.
 
 1. Push this repository to a Git provider connected to Render.
 2. Create a Blueprint in Render using the repository's `render.yaml`.
-3. Enter `OPENROUTER_API_KEY`, `FREELLMAPI_KEY`, and `FREELLMAPI_BASE_URL` when
-   prompted. The FreeLLMAPI URL must be reachable from Render; `localhost` only
-   works if FreeLLMAPI runs in the same service.
-4. Deploy the background worker. It writes the dataset to the attached
-   persistent disk at `/var/data/dataset.jsonl`.
+3. Add `OPENROUTER_API_KEY` and, to enable the fallback, `FREELLMAPI_KEY` in the
+   service's environment. Set `FREELLMAPI_BASE_URL` if the default is not your
+   FreeLLMAPI endpoint.
+4. Deploy the web service. It starts generating up to 1,000 valid new rows and
+   serves a JSON status response at `/`, `/health`, and `/status`.
 
-The Blueprint uses a paid worker plan because Render persistent disks require a
-paid service. The worker runs a batch of up to 1,000 valid new rows and exits;
-restart or redeploy it to run another batch.
+The Render free tier has an ephemeral filesystem, so `dataset.jsonl` can be
+lost when the service restarts or redeploys. Download or export the generated
+file before then if you need to keep it. Free web services can also spin down
+when idle; requests to the status endpoints wake them.

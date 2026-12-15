@@ -1,8 +1,11 @@
 import json
 import os
+import sys
+import threading
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Literal, Union
 
@@ -52,6 +55,8 @@ RETRY_BASE_SECONDS = 5
 MAX_RETRY_SECONDS = 300
 MAX_PRIMARY_RETRIES = 3
 OUTPUT_FILE = Path(os.getenv("DATASET_PATH", "dataset.jsonl").strip() or "dataset.jsonl")
+GENERATION_STATUS = {"status": "starting"}
+GENERATION_STATUS_LOCK = threading.Lock()
 
 
 class ReadFileArgs(BaseModel):
@@ -340,5 +345,45 @@ def main(target_valid_rows: int = 100) -> None:
     print(f"Done. Saved {saved} valid rows to {OUTPUT_FILE}.")
 
 
+class StatusHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path not in {"/", "/health", "/status"}:
+            self.send_error(404)
+            return
+
+        with GENERATION_STATUS_LOCK:
+            response_body = json.dumps(GENERATION_STATUS).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(response_body)))
+        self.end_headers()
+        self.wfile.write(response_body)
+
+
+def run_web_service() -> None:
+    def generate_dataset() -> None:
+        with GENERATION_STATUS_LOCK:
+            GENERATION_STATUS["status"] = "running"
+        try:
+            main(target_valid_rows=1000)
+        except Exception as exc:
+            print(f"[ERROR] Dataset generation stopped: {exc}", flush=True)
+            with GENERATION_STATUS_LOCK:
+                GENERATION_STATUS["status"] = "failed"
+                GENERATION_STATUS["error"] = str(exc)
+        else:
+            with GENERATION_STATUS_LOCK:
+                GENERATION_STATUS["status"] = "completed"
+
+    port = int(os.getenv("PORT", "8000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), StatusHandler)
+    threading.Thread(target=generate_dataset, daemon=True).start()
+    print(f"Status server listening on port {port}", flush=True)
+    server.serve_forever()
+
+
 if __name__ == "__main__":
-    main(target_valid_rows=1000)
+    if "--web" in sys.argv[1:]:
+        run_web_service()
+    else:
+        main(target_valid_rows=1000)
