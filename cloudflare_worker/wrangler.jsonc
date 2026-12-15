@@ -1,21 +1,21 @@
 {
-	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "lfm-distill-backup",
-	"main": "src/index.js",
-	"compatibility_date": "2026-12-15",
-	"workers_dev": true,
-	"vars": {
-		"RENDER_BASE_URL": "https://your-render-service.onrender.com"
-	},
-	"kv_namespaces": [
-		{
-			"binding": "DATASET_KV",
-			"id": "a3dbdab500fc4befb8513b1eed38a8a5"
-		}
-	],
-	"triggers": {
-		"crons": [
-			"*/10 * * * *"
-		]
-	}
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lfm-distill-backup",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-15",
+  "workers_dev": true,
+  "vars": {
+    "RENDER_BASE_URL": "https://lfm-distill.onrender.com"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "DATASET_KV",
+      "id": "a3dbdab500fc4befb8513b1eed38a8a5"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "*/10 * * * *"
+    ]
+  }
 }
