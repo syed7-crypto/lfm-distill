@@ -389,6 +389,7 @@ def worker_request(path: str, method: str = "GET", payload: dict | None = None) 
         data=body,
         headers={
             "Authorization": f"Bearer {BACKUP_TOKEN}",
+            "User-Agent": "lfm-distill-generator/1.0",
             **({"Content-Type": "application/json"} if body is not None else {}),
         },
         method=method,
