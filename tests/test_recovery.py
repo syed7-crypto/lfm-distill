@@ -145,3 +145,36 @@ def test_main_resumes_saved_rows_and_persists_completion(tmp_path, monkeypatch) 
     assert generator.CURRENT_CHECKPOINT.attempts == 3
     assert generator.CURRENT_CHECKPOINT.completed is True
     assert len(snapshots) == 2
+
+def test_main_stays_idle_when_checkpoint_is_already_completed(tmp_path, monkeypatch) -> None:
+    output = tmp_path / "dataset.jsonl"
+    output.write_text(json.dumps(training_row("Completed row")) + "\n", encoding="utf-8")
+    completed = generator.RecoveryCheckpoint(
+        batch_id="done-batch",
+        target_valid_rows=1,
+        saved=1,
+        attempts=1,
+        revision=5,
+        completed=True,
+    )
+    recovery_ready = threading.Event()
+    monkeypatch.setattr(generator, "OUTPUT_FILE", output)
+    monkeypatch.setattr(generator, "RECOVERY_READY", recovery_ready)
+    monkeypatch.setattr(generator, "CURRENT_CHECKPOINT", None)
+    monkeypatch.setattr(
+        generator,
+        "generate_one",
+        lambda _seed: (_ for _ in ()).throw(AssertionError("Should not call LLM")),
+    )
+    monkeypatch.setattr(
+        generator,
+        "persist_current_checkpoint",
+        lambda: (_ for _ in ()).throw(AssertionError("Should not rewrite R2")),
+    )
+
+    generator.main(target_valid_rows=1000, recovery_state=completed)
+
+    assert recovery_ready.is_set()
+    assert generator.CURRENT_CHECKPOINT == completed
+    assert generator.GENERATION_STATUS["status"] == "completed"
+    assert generator.GENERATION_STATUS["saved"] == 1

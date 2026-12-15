@@ -522,15 +522,17 @@ def main(
 
     checkpoint = recovery_state or create_checkpoint(target_valid_rows)
     if checkpoint.completed:
-        checkpoint = RecoveryCheckpoint(
-            batch_id=uuid.uuid4().hex,
-            target_valid_rows=target_valid_rows,
-            saved=0,
-            attempts=0,
-            revision=checkpoint.revision + 1,
+        with DATASET_LOCK:
+            CURRENT_CHECKPOINT = checkpoint
+        RECOVERY_READY.set()
+        update_generation_status("completed", checkpoint, recovery_ready=True)
+        print(
+            f"[INFO] Batch {checkpoint.batch_id} already completed "
+            f"({checkpoint.saved}/{checkpoint.target_valid_rows} rows). Staying idle.",
+            flush=True,
         )
-    else:
-        target_valid_rows = checkpoint.target_valid_rows
+        return
+    target_valid_rows = checkpoint.target_valid_rows
 
     saved = checkpoint.saved
     attempts = checkpoint.attempts
