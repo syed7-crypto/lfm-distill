@@ -26,37 +26,25 @@ function makeSnapshot(revision = 1) {
 
 function makeEnv(values = {}) {
   const data = new Map();
-  let etagNumber = 0;
   return {
     BACKUP_TOKEN: token,
     RENDER_BASE_URL: "https://generator.example",
-    DATASET_BUCKET: {
+    DATASET_KV: {
       async get(key) {
-        const value = data.get(key);
-        return value === undefined
-          ? null
-          : { text: async () => value.body, customMetadata: value.customMetadata };
+        const entry = data.get(key);
+        return entry === undefined ? null : entry.value;
       },
-      async head(key) {
-        const value = data.get(key);
-        return value === undefined ? null : value;
+      async getWithMetadata(key) {
+        const entry = data.get(key);
+        return entry === undefined
+          ? { value: null, metadata: null }
+          : { value: entry.value, metadata: entry.metadata };
       },
       async put(key, value, options = {}) {
-        const current = data.get(key);
-        const condition = options.onlyIf;
-        if (
-          (condition?.etagMatches && current?.etag !== condition.etagMatches) ||
-          (condition?.etagDoesNotMatch === "*" && current)
-        ) {
-          return null;
-        }
-        const object = {
-          body: value,
-          etag: `test-etag-${++etagNumber}`,
-          customMetadata: options.customMetadata || {},
-        };
-        data.set(key, object);
-        return object;
+        data.set(key, {
+          value: String(value),
+          metadata: options.metadata || null,
+        });
       },
     },
     ...values,
@@ -86,8 +74,10 @@ test("checkpoint route authenticates and restores a validated snapshot", async (
     env,
   );
   assert.deepEqual((await restored.json()).snapshot, makeSnapshot());
-  const savedObject = await env.DATASET_BUCKET.get(SNAPSHOT_KEY);
-  assert.equal(await savedObject.text(), JSON.stringify(makeSnapshot()));
+  assert.equal(
+    await env.DATASET_KV.get(SNAPSHOT_KEY),
+    JSON.stringify(makeSnapshot()),
+  );
 });
 
 test("protected routes reject unauthorized requests", async () => {
@@ -101,8 +91,8 @@ test("protected routes reject unauthorized requests", async () => {
 test("checkpoint route rejects invalid snapshots and stale revisions", async () => {
   const env = makeEnv();
   const newer = makeSnapshot(4);
-  await env.DATASET_BUCKET.put(SNAPSHOT_KEY, JSON.stringify(newer), {
-    customMetadata: { revision: "4" },
+  await env.DATASET_KV.put(SNAPSHOT_KEY, JSON.stringify(newer), {
+    metadata: { revision: "4" },
   });
 
   const staleResponse = await worker.fetch(
@@ -126,22 +116,11 @@ test("checkpoint route rejects invalid snapshots and stale revisions", async () 
   assert.equal(invalidResponse.status, 400);
 });
 
-test("conditional R2 writes do not replace a checkpoint that advanced concurrently", async () => {
+test("KV writes refuse to replace a newer checkpoint", async () => {
   const env = makeEnv();
-  await env.DATASET_BUCKET.put(SNAPSHOT_KEY, JSON.stringify(makeSnapshot(1)), {
-    customMetadata: { revision: "1" },
+  await env.DATASET_KV.put(SNAPSHOT_KEY, JSON.stringify(makeSnapshot(3)), {
+    metadata: { revision: "3" },
   });
-  const originalPut = env.DATASET_BUCKET.put;
-  let simulateConcurrentUpdate = true;
-  env.DATASET_BUCKET.put = async (key, value, options = {}) => {
-    if (simulateConcurrentUpdate) {
-      simulateConcurrentUpdate = false;
-      await originalPut(key, JSON.stringify(makeSnapshot(3)), {
-        customMetadata: { revision: "3" },
-      });
-    }
-    return originalPut(key, value, options);
-  };
 
   const result = await storeSnapshot(env, makeSnapshot(2));
 
@@ -150,8 +129,9 @@ test("conditional R2 writes do not replace a checkpoint that advanced concurrent
     status: 409,
     error: "Refusing to overwrite a newer checkpoint",
   });
-  const current = await env.DATASET_BUCKET.head(SNAPSHOT_KEY);
-  assert.equal(current.customMetadata.revision, "3");
+  const stored = await env.DATASET_KV.getWithMetadata(SNAPSHOT_KEY);
+  assert.equal(stored.metadata.revision, "3");
+  assert.deepEqual(JSON.parse(stored.value), makeSnapshot(3));
 });
 
 test("scheduled backup pings Render and stores a ready snapshot", async () => {
@@ -180,7 +160,7 @@ test("scheduled backup pings Render and stores a ready snapshot", async () => {
     "https://generator.example/snapshot",
   ]);
   assert.deepEqual(
-    JSON.parse(await (await env.DATASET_BUCKET.get(SNAPSHOT_KEY)).text()),
+    JSON.parse(await env.DATASET_KV.get(SNAPSHOT_KEY)),
     makeSnapshot(2),
   );
 });

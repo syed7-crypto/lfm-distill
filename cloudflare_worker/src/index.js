@@ -1,5 +1,6 @@
 const SNAPSHOT_KEY = "dataset-checkpoint.json";
-const MAX_SNAPSHOT_BYTES = 100 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024;
+const MAX_SNAPSHOT_LIMIT_LABEL = "25 MiB";
 const encoder = new TextEncoder();
 
 function jsonResponse(payload, status = 200) {
@@ -56,42 +57,52 @@ function validateSnapshot(snapshot) {
   }
 }
 
+function requireDatasetKv(env) {
+  if (!env.DATASET_KV) {
+    throw new Error("DATASET_KV binding is not configured");
+  }
+  return env.DATASET_KV;
+}
+
+async function readStoredSnapshot(env) {
+  const kv = requireDatasetKv(env);
+  const stored = await kv.getWithMetadata(SNAPSHOT_KEY, "text");
+  if (!stored || stored.value === null || stored.value === undefined) {
+    return null;
+  }
+  return {
+    value: stored.value,
+    metadata: stored.metadata || {},
+  };
+}
+
 async function storeSnapshot(env, snapshot, serialized = null) {
   validateSnapshot(snapshot);
   const value = serialized || JSON.stringify(snapshot);
   if (encoder.encode(value).byteLength > MAX_SNAPSHOT_BYTES) {
-    return { stored: false, status: 413, error: "Snapshot exceeds the 100 MiB request limit" };
+    return {
+      stored: false,
+      status: 413,
+      error: `Snapshot exceeds the ${MAX_SNAPSHOT_LIMIT_LABEL} Cloudflare KV value limit`,
+    };
   }
-  if (!env.DATASET_BUCKET) {
-    throw new Error("DATASET_BUCKET binding is not configured");
-  }
-
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const current = await env.DATASET_BUCKET.head(SNAPSHOT_KEY);
-    const currentRevision = Number(current?.customMetadata?.revision);
-    if (
-      Number.isSafeInteger(currentRevision) &&
-      currentRevision > snapshot.checkpoint.revision
-    ) {
-      return { stored: false, status: 409, error: "Refusing to overwrite a newer checkpoint" };
-    }
-
-    const result = await env.DATASET_BUCKET.put(SNAPSHOT_KEY, value, {
-      onlyIf: current
-        ? { etagMatches: current.etag }
-        : { etagDoesNotMatch: "*" },
-      httpMetadata: { contentType: "application/json; charset=utf-8" },
-      customMetadata: {
-        revision: String(snapshot.checkpoint.revision),
-        batchId: snapshot.checkpoint.batch_id,
-      },
-    });
-    if (result) {
-      return { stored: true, status: 200 };
-    }
+  const kv = requireDatasetKv(env);
+  const existing = await readStoredSnapshot(env);
+  const currentRevision = Number(existing?.metadata?.revision);
+  if (
+    Number.isSafeInteger(currentRevision) &&
+    currentRevision > snapshot.checkpoint.revision
+  ) {
+    return { stored: false, status: 409, error: "Refusing to overwrite a newer checkpoint" };
   }
 
-  return { stored: false, status: 409, error: "Checkpoint changed during the write; retry later" };
+  await kv.put(SNAPSHOT_KEY, value, {
+    metadata: {
+      revision: String(snapshot.checkpoint.revision),
+      batchId: snapshot.checkpoint.batch_id,
+    },
+  });
+  return { stored: true, status: 200 };
 }
 
 async function runScheduledBackup(env) {
@@ -129,16 +140,14 @@ async function runScheduledBackup(env) {
     throw new Error(`Render returned invalid snapshot JSON: ${error.message}`);
   }
 
-  if (!env.DATASET_BUCKET) {
-    throw new Error("DATASET_BUCKET binding is not configured");
-  }
-  const existing = await env.DATASET_BUCKET.head(SNAPSHOT_KEY);
-  const currentRevision = Number(existing?.customMetadata?.revision);
+  requireDatasetKv(env);
+  const existing = await readStoredSnapshot(env);
+  const currentRevision = Number(existing?.metadata?.revision);
   if (
     Number.isSafeInteger(currentRevision) &&
     currentRevision >= snapshot.checkpoint.revision
   ) {
-    console.log(`R2 already has checkpoint revision ${currentRevision}.`);
+    console.log(`KV already has checkpoint revision ${currentRevision}.`);
     return;
   }
 
@@ -150,7 +159,7 @@ async function runScheduledBackup(env) {
     }
     throw new Error(result.error);
   }
-  console.log(`Saved checkpoint revision ${snapshot.checkpoint.revision} to R2.`);
+  console.log(`Saved checkpoint revision ${snapshot.checkpoint.revision} to KV.`);
 }
 
 export default {
@@ -165,19 +174,19 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/restore") {
-      if (!env.DATASET_BUCKET) {
-        return jsonResponse({ error: "DATASET_BUCKET binding is not configured" }, 503);
+      if (!env.DATASET_KV) {
+        return jsonResponse({ error: "DATASET_KV binding is not configured" }, 503);
       }
       let snapshot;
       try {
-        const object = await env.DATASET_BUCKET.get(SNAPSHOT_KEY);
-        if (!object) {
+        const stored = await env.DATASET_KV.get(SNAPSHOT_KEY, "text");
+        if (stored === null || stored === undefined) {
           return jsonResponse({ snapshot: null });
         }
-        snapshot = JSON.parse(await object.text());
+        snapshot = JSON.parse(stored);
         validateSnapshot(snapshot);
       } catch (error) {
-        console.error(`Stored R2 checkpoint could not be read: ${error.message}`);
+        console.error(`Stored KV checkpoint could not be read: ${error.message}`);
         return jsonResponse({ error: "Stored checkpoint could not be read" }, 503);
       }
       return jsonResponse({ snapshot });
@@ -187,14 +196,14 @@ export default {
       const contentLength = Number(request.headers.get("content-length"));
       if (Number.isFinite(contentLength) && contentLength > MAX_SNAPSHOT_BYTES) {
         return jsonResponse(
-          { error: "Snapshot exceeds the 100 MiB request limit" },
+          { error: `Snapshot exceeds the ${MAX_SNAPSHOT_LIMIT_LABEL} Cloudflare KV value limit` },
           413,
         );
       }
       const serialized = await request.text();
       if (encoder.encode(serialized).byteLength > MAX_SNAPSHOT_BYTES) {
         return jsonResponse(
-          { error: "Snapshot exceeds the 100 MiB request limit" },
+          { error: `Snapshot exceeds the ${MAX_SNAPSHOT_LIMIT_LABEL} Cloudflare KV value limit` },
           413,
         );
       }

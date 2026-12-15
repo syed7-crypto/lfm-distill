@@ -27,20 +27,24 @@ a different output file.
 5. Deploy the web service. It restores the latest checkpoint before generation
    and serves JSON status at `/`, `/health`, and `/status`.
 
-## Cloudflare R2 backup and keepalive
+## Cloudflare KV backup and keepalive
 
-The Cloudflare Worker stores the dataset and generator checkpoint in R2 after
-each accepted row. Its ten-minute Cron Trigger also pings Render and repairs
-the stored snapshot if a previous per-row upload failed. R2's strong
-read-after-write consistency makes it suitable for restoring the latest saved
-checkpoint. The shared `CLOUDFLARE_BACKUP_TOKEN` must be a long random secret
-and must match in both services.
+The Cloudflare Worker stores the dataset and generator checkpoint in a
+Cloudflare KV namespace after each accepted row. Its ten-minute Cron Trigger
+also pings Render and repairs the stored snapshot if a previous per-row upload
+failed. KV is eventually consistent, so a restore immediately after a write
+can briefly return the previous checkpoint. The shared
+`CLOUDFLARE_BACKUP_TOKEN` must be a long random secret and must match in both
+services.
 
-1. From `cloudflare_worker`, create the R2 bucket:
+1. From `cloudflare_worker`, create the KV namespace:
 
    ```sh
-   npx wrangler r2 bucket create lfm-distill-state
+   npx wrangler kv namespace create lfm-distill-state
    ```
+
+   Copy the returned namespace `id` into `kv_namespaces[0].id` in
+   `wrangler.jsonc`, replacing `REPLACE_WITH_KV_NAMESPACE_ID`.
 
 2. Generate one long random token and use the same value for both services.
    Leave the `RENDER_BASE_URL` placeholder in `wrangler.jsonc` for now.
@@ -64,7 +68,7 @@ The ten-minute Cron request is intended to prevent Render's 15-minute idle
 shutdown, but it is best-effort and cannot prevent independent Render restarts
 or missed requests. If an immediate per-row upload fails, the Worker logs it
 and the next Cron snapshot attempts to repair the checkpoint. A restart before
-that repair can lose progress since the last successful R2 write. The local
-filesystem remains ephemeral; successful R2 checkpoints are the durable copy.
-Snapshots above 100 MiB are rejected by the Worker so they cannot silently
-replace a valid smaller checkpoint.
+that repair can lose progress since the last successful KV write. The local
+filesystem remains ephemeral; successful KV checkpoints are the durable copy.
+Snapshots above 25 MiB are rejected by the Worker to stay within KV's value
+size limit and so they cannot silently replace a valid smaller checkpoint.

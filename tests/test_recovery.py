@@ -169,7 +169,7 @@ def test_main_stays_idle_when_checkpoint_is_already_completed(tmp_path, monkeypa
     monkeypatch.setattr(
         generator,
         "persist_current_checkpoint",
-        lambda: (_ for _ in ()).throw(AssertionError("Should not rewrite R2")),
+        lambda: (_ for _ in ()).throw(AssertionError("Should not rewrite KV")),
     )
 
     generator.main(target_valid_rows=1000, recovery_state=completed)
