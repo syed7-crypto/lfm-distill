@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lfm-distill-backup",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-15",
+  "workers_dev": true,
+  "vars": {
+    "RENDER_BASE_URL": "https://your-render-service.onrender.com"
+  },
+  "r2_buckets": [
+    {
+      "binding": "DATASET_BUCKET",
+      "bucket_name": "lfm-distill-state"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/10 * * * *"]
+  }
+}

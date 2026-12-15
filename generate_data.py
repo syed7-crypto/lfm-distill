@@ -1,17 +1,22 @@
+import hmac
 import json
 import os
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Literal, Union
+from urllib.error import URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 load_dotenv()
 
@@ -55,7 +60,40 @@ RETRY_BASE_SECONDS = 5
 MAX_RETRY_SECONDS = 300
 MAX_PRIMARY_RETRIES = 3
 OUTPUT_FILE = Path(os.getenv("DATASET_PATH", "dataset.jsonl").strip() or "dataset.jsonl")
-GENERATION_STATUS = {"status": "starting"}
+BACKUP_WORKER_URL = os.getenv("CLOUDFLARE_WORKER_URL", "").strip().rstrip("/")
+BACKUP_TOKEN = os.getenv("CLOUDFLARE_BACKUP_TOKEN", "")
+if bool(BACKUP_WORKER_URL) != bool(BACKUP_TOKEN):
+    raise RuntimeError(
+        "Set both CLOUDFLARE_WORKER_URL and CLOUDFLARE_BACKUP_TOKEN to enable backups"
+    )
+BACKUP_ENABLED = bool(BACKUP_WORKER_URL and BACKUP_TOKEN)
+if BACKUP_ENABLED:
+    worker_url = urlparse(BACKUP_WORKER_URL)
+    if (
+        worker_url.scheme != "https"
+        or not worker_url.netloc
+        or worker_url.path not in {"", "/"}
+        or worker_url.query
+        or worker_url.fragment
+    ):
+        raise ValueError("CLOUDFLARE_WORKER_URL must be an HTTPS Worker base URL")
+if os.getenv("REQUIRE_CLOUDFLARE_BACKUP", "").strip().casefold() in {"1", "true", "yes"}:
+    if not BACKUP_ENABLED:
+        raise RuntimeError(
+            "Cloudflare backup is required; set CLOUDFLARE_WORKER_URL and CLOUDFLARE_BACKUP_TOKEN"
+        )
+RECOVERY_READY = threading.Event()
+DATASET_LOCK = threading.RLock()
+CURRENT_CHECKPOINT: "RecoveryCheckpoint | None" = None
+GENERATION_STATUS = {
+    "status": "starting",
+    "recovery_ready": False,
+    "backup_enabled": BACKUP_ENABLED,
+    "saved": 0,
+    "target": 1000,
+    "attempts": 0,
+    "revision": 0,
+}
 GENERATION_STATUS_LOCK = threading.Lock()
 
 
@@ -105,6 +143,30 @@ class TrainingRow(BaseModel):
     prompt: str = Field(min_length=5)
     thought: str = Field(min_length=5, max_length=400)
     tool_call: ToolCall
+
+
+class RecoveryCheckpoint(BaseModel):
+    schema_version: Literal[1] = 1
+    batch_id: str = Field(min_length=1)
+    target_valid_rows: int = Field(gt=0)
+    saved: int = Field(ge=0)
+    attempts: int = Field(ge=0)
+    revision: int = Field(ge=0)
+    completed: bool = False
+
+    @model_validator(mode="after")
+    def validate_progress(self) -> "RecoveryCheckpoint":
+        if self.saved > self.target_valid_rows:
+            raise ValueError("saved rows cannot exceed the batch target")
+        if self.attempts < self.saved:
+            raise ValueError("attempt count cannot be less than saved rows")
+        return self
+
+
+class DatasetSnapshot(BaseModel):
+    schema_version: Literal[1] = 1
+    dataset: str
+    checkpoint: RecoveryCheckpoint
 
 
 SYSTEM_PROMPT = """You generate training examples for a small coding assistant.
@@ -251,6 +313,149 @@ def load_existing_prompts(path: Path = OUTPUT_FILE) -> set[str]:
     return prompts
 
 
+def create_checkpoint(target_valid_rows: int = 1000) -> RecoveryCheckpoint:
+    return RecoveryCheckpoint(
+        batch_id=uuid.uuid4().hex,
+        target_valid_rows=target_valid_rows,
+        saved=0,
+        attempts=0,
+        revision=0,
+    )
+
+
+def update_generation_status(
+    status: str | None = None,
+    checkpoint: RecoveryCheckpoint | None = None,
+    **updates: object,
+) -> None:
+    with GENERATION_STATUS_LOCK:
+        if status is not None:
+            GENERATION_STATUS["status"] = status
+        if checkpoint is not None:
+            GENERATION_STATUS.update(
+                saved=checkpoint.saved,
+                target=checkpoint.target_valid_rows,
+                attempts=checkpoint.attempts,
+                revision=checkpoint.revision,
+            )
+        GENERATION_STATUS.update(updates)
+
+
+def validate_snapshot(payload: object) -> DatasetSnapshot:
+    snapshot = DatasetSnapshot.model_validate(payload)
+    for line_number, line in enumerate(snapshot.dataset.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            TrainingRow.model_validate(json.loads(line))
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise ValueError(f"Invalid dataset row at line {line_number}: {exc}") from exc
+    return snapshot
+
+
+def write_restored_dataset(contents: str) -> None:
+    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = OUTPUT_FILE.with_name(f"{OUTPUT_FILE.name}.restore.tmp")
+    try:
+        temporary_file.write_text(contents, encoding="utf-8")
+        temporary_file.replace(OUTPUT_FILE)
+    finally:
+        temporary_file.unlink(missing_ok=True)
+
+
+def make_dataset_snapshot() -> dict:
+    if not RECOVERY_READY.is_set():
+        raise RuntimeError("Recovery has not completed")
+    with DATASET_LOCK:
+        if CURRENT_CHECKPOINT is None:
+            raise RuntimeError("Generation checkpoint is not initialized")
+        dataset = OUTPUT_FILE.read_text(encoding="utf-8") if OUTPUT_FILE.exists() else ""
+        return DatasetSnapshot(
+            dataset=dataset,
+            checkpoint=CURRENT_CHECKPOINT,
+        ).model_dump()
+
+
+def worker_request(path: str, method: str = "GET", payload: dict | None = None) -> bytes:
+    if not BACKUP_ENABLED:
+        raise RuntimeError("Cloudflare backup is not configured")
+    body = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if payload is not None
+        else None
+    )
+    request = Request(
+        f"{BACKUP_WORKER_URL}/{path.lstrip('/')}",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {BACKUP_TOKEN}",
+            **({"Content-Type": "application/json"} if body is not None else {}),
+        },
+        method=method,
+    )
+    with urlopen(request, timeout=30) as response:
+        return response.read()
+
+
+def restore_remote_checkpoint() -> RecoveryCheckpoint | None:
+    if not BACKUP_ENABLED:
+        return None
+
+    retry_number = 0
+    while True:
+        try:
+            response = json.loads(worker_request("restore"))
+            if not isinstance(response, dict) or "snapshot" not in response:
+                raise ValueError("Invalid response from Cloudflare restore endpoint")
+            if response["snapshot"] is None:
+                print("[INFO] No Cloudflare checkpoint found; starting a new batch.", flush=True)
+                return None
+
+            snapshot = validate_snapshot(response["snapshot"])
+            with DATASET_LOCK:
+                write_restored_dataset(snapshot.dataset)
+            print(
+                f"[INFO] Restored batch {snapshot.checkpoint.batch_id} "
+                f"at revision {snapshot.checkpoint.revision}.",
+                flush=True,
+            )
+            return snapshot.checkpoint
+        except (URLError, TimeoutError, OSError) as exc:
+            retry_number += 1
+            delay = min(RETRY_BASE_SECONDS * (2 ** min(retry_number - 1, 10)), MAX_RETRY_SECONDS)
+            print(
+                f"[WARN] Cloudflare restore failed: {exc}. Retrying in {delay:g}s "
+                f"(retry {retry_number}).",
+                flush=True,
+            )
+            time.sleep(delay)
+
+
+def persist_current_checkpoint() -> bool:
+    if not BACKUP_ENABLED:
+        return False
+    for retry_number in range(1, 4):
+        try:
+            worker_request("checkpoint", method="POST", payload=make_dataset_snapshot())
+            update_generation_status(
+                backup_error=None,
+                last_backup_at=datetime.now(timezone.utc).isoformat(),
+            )
+            return True
+        except (URLError, TimeoutError, OSError, RuntimeError) as exc:
+            delay = min(2 ** retry_number, 5)
+            print(
+                f"[WARN] Cloudflare checkpoint sync failed: {exc} "
+                f"(retry {retry_number}/3).",
+                flush=True,
+            )
+            if retry_number < 3:
+                time.sleep(delay)
+            else:
+                update_generation_status(backup_error=str(exc))
+    return False
+
+
 def request_completion(provider: str, seed_instruction: str):
     retry_number = 0
     while True:
@@ -309,17 +514,44 @@ def generate_one(seed_instruction: str) -> dict | None:
         return None
 
 
-def main(target_valid_rows: int = 100) -> None:
-    saved = 0
-    attempts = 0
+def main(
+    target_valid_rows: int = 100,
+    recovery_state: RecoveryCheckpoint | None = None,
+) -> None:
+    global CURRENT_CHECKPOINT
+
+    checkpoint = recovery_state or create_checkpoint(target_valid_rows)
+    if checkpoint.completed:
+        checkpoint = RecoveryCheckpoint(
+            batch_id=uuid.uuid4().hex,
+            target_valid_rows=target_valid_rows,
+            saved=0,
+            attempts=0,
+            revision=checkpoint.revision + 1,
+        )
+    else:
+        target_valid_rows = checkpoint.target_valid_rows
+
+    saved = checkpoint.saved
+    attempts = checkpoint.attempts
     max_attempts = target_valid_rows * 4
-    existing_prompts = load_existing_prompts()
+    existing_prompts = load_existing_prompts(OUTPUT_FILE)
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with DATASET_LOCK:
+        CURRENT_CHECKPOINT = checkpoint
+    RECOVERY_READY.set()
+    update_generation_status("running", checkpoint, recovery_ready=True)
 
     with OUTPUT_FILE.open("a", encoding="utf-8") as f:
         while saved < target_valid_rows and attempts < max_attempts:
             seed = SAMPLE_SEEDS[attempts % len(SAMPLE_SEEDS)]
             attempts += 1
+            with DATASET_LOCK:
+                checkpoint = CURRENT_CHECKPOINT.model_copy(
+                    update={"attempts": attempts, "revision": CURRENT_CHECKPOINT.revision + 1}
+                )
+                CURRENT_CHECKPOINT = checkpoint
+            update_generation_status(checkpoint=checkpoint)
             try:
                 row = generate_one(seed)
             except APIError as exc:
@@ -334,46 +566,83 @@ def main(target_valid_rows: int = 100) -> None:
                     time.sleep(1.5)
                     continue
 
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-                f.flush()
+                with DATASET_LOCK:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    f.flush()
+                    checkpoint = CURRENT_CHECKPOINT.model_copy(
+                        update={
+                            "saved": saved + 1,
+                            "revision": CURRENT_CHECKPOINT.revision + 1,
+                        }
+                    )
+                    CURRENT_CHECKPOINT = checkpoint
                 existing_prompts.add(normalized_prompt)
                 saved += 1
                 print(f"[SAVED {saved}/{target_valid_rows}] -> {row['tool_call']['name']}")
+                update_generation_status(checkpoint=checkpoint)
+                persist_current_checkpoint()
 
             time.sleep(1.5)
 
+    with DATASET_LOCK:
+        checkpoint = CURRENT_CHECKPOINT.model_copy(
+            update={"completed": True, "revision": CURRENT_CHECKPOINT.revision + 1}
+        )
+        CURRENT_CHECKPOINT = checkpoint
+    update_generation_status(checkpoint=checkpoint)
+    persist_current_checkpoint()
     print(f"Done. Saved {saved} valid rows to {OUTPUT_FILE}.")
 
 
 class StatusHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        if self.path not in {"/", "/health", "/status"}:
-            self.send_error(404)
-            return
-
-        with GENERATION_STATUS_LOCK:
-            response_body = json.dumps(GENERATION_STATUS).encode("utf-8")
-        self.send_response(200)
+    def send_json(self, status_code: int, payload: dict) -> None:
+        response_body = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
         self.wfile.write(response_body)
 
+    def authorized(self) -> bool:
+        authorization = self.headers.get("Authorization", "")
+        return BACKUP_ENABLED and hmac.compare_digest(
+            authorization, f"Bearer {BACKUP_TOKEN}"
+        )
+
+    def do_GET(self) -> None:
+        if self.path == "/snapshot":
+            if not self.authorized():
+                self.send_json(401, {"error": "unauthorized"})
+                return
+            if not RECOVERY_READY.is_set():
+                self.send_json(503, {"error": "recovery is not ready"})
+                return
+            try:
+                self.send_json(200, make_dataset_snapshot())
+            except (OSError, RuntimeError) as exc:
+                self.send_json(500, {"error": f"could not create snapshot: {exc}"})
+            return
+
+        if self.path not in {"/", "/health", "/status"}:
+            self.send_error(404)
+            return
+
+        with GENERATION_STATUS_LOCK:
+            status = dict(GENERATION_STATUS)
+        self.send_json(200, status)
+
 
 def run_web_service() -> None:
     def generate_dataset() -> None:
-        with GENERATION_STATUS_LOCK:
-            GENERATION_STATUS["status"] = "running"
+        update_generation_status("restoring", recovery_ready=False)
         try:
-            main(target_valid_rows=1000)
+            recovery_state = restore_remote_checkpoint()
+            main(target_valid_rows=1000, recovery_state=recovery_state)
         except Exception as exc:
             print(f"[ERROR] Dataset generation stopped: {exc}", flush=True)
-            with GENERATION_STATUS_LOCK:
-                GENERATION_STATUS["status"] = "failed"
-                GENERATION_STATUS["error"] = str(exc)
+            update_generation_status("failed", error=str(exc))
         else:
-            with GENERATION_STATUS_LOCK:
-                GENERATION_STATUS["status"] = "completed"
+            update_generation_status("completed")
 
     port = int(os.getenv("PORT", "8000"))
     server = ThreadingHTTPServer(("0.0.0.0", port), StatusHandler)

@@ -1,0 +1,8 @@
+{
+  "name": "lfm-distill-cloudflare-backup",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

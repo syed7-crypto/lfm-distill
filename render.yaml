@@ -15,3 +15,9 @@ services:
         sync: false
       - key: FREELLMAPI_MODEL
         value: nvidia/nemotron-3.5-lightning:free
+      - key: CLOUDFLARE_WORKER_URL
+        sync: false
+      - key: CLOUDFLARE_BACKUP_TOKEN
+        sync: false
+      - key: REQUIRE_CLOUDFLARE_BACKUP
+        value: "true"
