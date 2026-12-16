@@ -187,6 +187,16 @@ class TrainingRow(BaseModel):
 SLICE_TYPES = ("dynamic_schema", "contrastive_distractor", "multi_turn", "abstention")
 SliceType = Literal["dynamic_schema", "contrastive_distractor", "multi_turn", "abstention"]
 
+THOUGHT_META_LEAK_MARKERS: tuple[str, ...] = (
+    "the scenario",
+    "scenario specifies",
+    "scenario instructs",
+    "expected tool",
+    "expected next tool",
+    "training example",
+    "meta-",
+)
+
 
 class TrainingRowV2(BaseModel):
     """A validated v2 training row with dynamic tools and optional abstention."""
@@ -248,6 +258,13 @@ class TrainingRowV2(BaseModel):
 
         if self.prompt.strip() != self.messages[0]["content"].strip():
             raise ValueError("prompt must match the first user message content")
+
+        thought_lower = self.thought.casefold()
+        for marker in THOUGHT_META_LEAK_MARKERS:
+            if marker in thought_lower:
+                raise ValueError(
+                    f"thought contains meta-reasoning leakage marker {marker!r}"
+                )
 
         if self.tool_call is None:
             if not isinstance(self.response, str) or not self.response.strip():
@@ -341,6 +358,117 @@ SAMPLE_SEEDS = [
     "Create a task where a subprocess command fails and the assistant must inspect its arguments, return code and stderr.",
     "Create a task where the assistant can answer a Python question directly without using any tools. Demonstrate why unnecessary tool calls should be avoided.",
     "Create a task where the requested change could affect unrelated functionality. The assistant must inspect dependencies and tests before editing.",
+]
+
+SEEDS_BY_TOOL: dict[str, list[str]] = {
+    "read_file": [
+        "A developer wants to inspect the full contents of a specific source file before deciding on a fix.",
+        "Someone needs a focused line range from a config or module to understand why startup fails.",
+        "An engineer asks what a known implementation actually does before modifying it.",
+    ],
+    "write_file": [
+        "A developer wants to create a brand-new module with a concrete helper that does not exist yet.",
+        "Someone needs a new fixture or config file written from scratch with the exact requested content.",
+        "An engineer asks to generate a small standalone script file at a new path.",
+    ],
+    "edit_file": [
+        "The engineer pastes the exact buggy snippet from a file and asks for a minimal targeted fix.",
+        "Someone wants one exact constant or return expression replaced in a function whose code is shown.",
+        "A developer asks to correct a small typo or wrong operator in a snippet already included in the message.",
+    ],
+    "delete_file": [
+        "A developer explicitly names an obsolete file that is no longer imported and asks to remove it.",
+        "Someone asks to delete a specific generated artifact or legacy module path.",
+        "An engineer wants one retired migration file removed by exact path.",
+    ],
+    "list_directory": [
+        "A developer wants to see the folder layout under a package before adding a new module.",
+        "Someone needs a recursive listing of files under a feature directory to locate relevant components.",
+        "An engineer asks what files exist in a specific directory before editing anything.",
+    ],
+    "stat_file": [
+        "An engineer asks whether a specific model or build artifact exists and when it was last modified.",
+        "Someone wants only the size and timestamp of a large file without reading its contents.",
+        "A developer checks file metadata to confirm a generated database was updated recently.",
+    ],
+    "search_code": [
+        "A developer wants every call site of a specific helper function across the repository.",
+        "Someone needs to find where a particular error message string is raised in source files.",
+        "An engineer asks where an environment variable or config key is referenced in code.",
+    ],
+    "find_files": [
+        "A developer needs to enumerate all migration or schema files matching a glob pattern.",
+        "Someone wants to locate every test file matching a naming pattern in the test tree.",
+        "An engineer asks for all JSON config files under a specific folder.",
+    ],
+    "get_symbol_definition": [
+        "A developer wants to jump to the definition of a named class in a specific language.",
+        "Someone needs to find where a function symbol is declared in the indexed codebase.",
+        "An engineer asks for the definition location of a constant or type symbol.",
+    ],
+    "git_status": [
+        "A developer wants to see which files have uncommitted changes before starting new work.",
+        "Someone asks whether there are untracked files in a subdirectory.",
+        "An engineer needs a short working-tree status summary before committing.",
+    ],
+    "git_diff": [
+        "A developer wants to review unstaged changes in a specific file or directory.",
+        "Someone asks for the staged diff before writing a commit message.",
+        "An engineer wants to compare the current working tree against a base branch.",
+    ],
+    "git_log": [
+        "A developer wants the recent commit history that touched a particular file.",
+        "Someone asks for the last few commits by a specific author.",
+        "An engineer wants to see recent commit messages and hashes before reverting or cherry-picking.",
+    ],
+    "git_checkout_branch": [
+        "A developer wants to create and switch to a new branch before making a fix.",
+        "Someone asks to switch to an existing branch to continue work.",
+        "An engineer wants a feature branch checked out with a specific name.",
+    ],
+    "run_tests": [
+        "A developer wants to run the focused test suite after a change and see pass/fail output.",
+        "Someone asks to execute pytest for a specific failing test file.",
+        "An engineer wants to verify a fix by running the project's test command.",
+    ],
+    "run_command": [
+        "A developer asks which Python or Go version the virtual environment or toolchain uses.",
+        "Someone needs a one-off shell command such as listing environment variables or checking a CLI flag.",
+        "An engineer wants to run an ad hoc diagnostic command in the repository workspace.",
+    ],
+    "check_linter": [
+        "A developer wants the configured linter run on a directory without auto-fixes.",
+        "Someone asks to lint one file and report style diagnostics.",
+        "An engineer wants to apply safe formatter or linter fixes to a package.",
+    ],
+    "query_sqlite": [
+        "A developer wants a read-only row count or summary query from a local SQLite database.",
+        "Someone asks to inspect the tables or recent rows in a local SQLite file.",
+        "An engineer needs a SQL query to check duplicate records in a local SQLite database.",
+    ],
+    "validate_json_schema": [
+        "A developer wants to validate a config JSON document against its JSON Schema file.",
+        "Someone asks whether a fixture or manifest obeys a specific schema and what errors appear.",
+        "An engineer needs schema validation for a deployment config before committing it.",
+    ],
+    "parse_env_file": [
+        "A developer wants the variable names from a .env file while masking secret values.",
+        "Someone asks which keys are configured in an example environment file.",
+        "An engineer needs to inspect a deployment env file without exposing credentials.",
+    ],
+    "inspect_logs": [
+        "A developer wants the most recent error lines from an application log file.",
+        "Someone asks to tail warnings from a service log to diagnose a failure.",
+        "An engineer needs the last lines of a log after a crash.",
+    ],
+}
+
+ABSTENTION_SEEDS: list[str] = [
+    "A developer asks a general programming or networking concept question that no repository tool can answer.",
+    "Someone asks the assistant to deploy to production Kubernetes or send a Slack message, capabilities absent from the toolset.",
+    "An engineer makes an ambiguous destructive cleanup request without naming specific files.",
+    "A developer asks to query or alter a production Postgres database when only local repository tools exist.",
+    "Someone asks for an explanation of a theoretical language feature with no codebase lookup needed.",
 ]
 
 # ---------------------------------------------------------------------------
@@ -799,6 +927,7 @@ def _build_teacher_context(
     rng: random.Random,
     slice_type: SliceType,
     seed_instruction: str = "",
+    expected_tool: str | None = None,
 ) -> dict[str, str]:
     """Generate fresh project, path, symbol and task context for a teacher call."""
     profile = rng.choice(PROJECT_PROFILES)
@@ -845,7 +974,12 @@ def _build_teacher_context(
     task_type = rng.choice(TASK_TYPES)
     branch_prefix = rng.choice(["fix", "bugfix", "hotfix", "chore", "feat"])
     branch_slug = function_name.replace("_", "-")[:28]
-    seed = seed_instruction.strip() or rng.choice(SAMPLE_SEEDS)
+    if seed_instruction.strip():
+        seed = seed_instruction.strip()
+    elif expected_tool is not None:
+        seed = rng.choice(SEEDS_BY_TOOL.get(expected_tool, SAMPLE_SEEDS))
+    else:
+        seed = rng.choice(ABSTENTION_SEEDS)
     data_word = rng.choice(MODULE_WORDS)
     config_word = rng.choice(MODULE_WORDS)
     log_word = rng.choice(MODULE_WORDS)
@@ -1003,12 +1137,17 @@ def build_scenario(
     fresh prompts and multi-turn histories for every call.
     """
     k = rng.randint(4, 7)
-    teacher_context = _build_teacher_context(rng, slice_type, seed_instruction)
 
     if slice_type == "dynamic_schema":
         name = rng.choice(TRAIN_TOOL_NAMES)
         template = TOOL_TEMPLATES[name]
         tools = sample_tools(name, "train_eval", rng, k=k)
+        teacher_context = _build_teacher_context(
+            rng,
+            slice_type,
+            seed_instruction,
+            expected_tool=name,
+        )
         return Scenario(
             slice_type=slice_type,
             tools=tools,
@@ -1024,6 +1163,12 @@ def build_scenario(
         name, prompt = rng.choice(CONTRASTIVE_CASES)
         template = TOOL_TEMPLATES[name]
         tools = sample_tools(name, "train_eval", rng, k=k)
+        teacher_context = _build_teacher_context(
+            rng,
+            slice_type,
+            seed_instruction,
+            expected_tool=name,
+        )
         return Scenario(
             slice_type=slice_type,
             tools=tools,
@@ -1039,6 +1184,12 @@ def build_scenario(
         case = rng.choice(MULTI_TURN_CASES)
         tools = sample_tools(case.expected_tool, "train_eval", rng, k=k)
         tools = _ensure_tools_present(tools, _history_tool_names(list(case.messages)), rng)
+        teacher_context = _build_teacher_context(
+            rng,
+            slice_type,
+            seed_instruction,
+            expected_tool=case.expected_tool,
+        )
         return Scenario(
             slice_type=slice_type,
             tools=tools,
@@ -1057,6 +1208,12 @@ def build_scenario(
     case = rng.choice(ABSTENTION_CASES)
     tools = sample_tools(None, "train_eval", rng, k=k)
     tools = _ensure_tool_absent(tools, case.needed_tool, rng)
+    teacher_context = _build_teacher_context(
+        rng,
+        "abstention",
+        seed_instruction,
+        expected_tool=None,
+    )
     return Scenario(
         slice_type="abstention",
         tools=tools,
@@ -1362,131 +1519,203 @@ def request_completion(
             time.sleep(delay)
 
 
-def _teacher_completion(messages: list[dict[str, str]], model: str) -> str | None:
+def _teacher_completion(
+    messages: list[dict[str, str]],
+    model: str,
+) -> tuple[str | None, str]:
     for index, provider in enumerate(PROVIDER_ORDER):
+        settings = PROVIDER_SETTINGS[provider]
         try:
             response = request_completion(provider, messages, model=model)
-            return response.choices[0].message.content or ""
+            content = response.choices[0].message.content or ""
+            response_model = getattr(response, "model", None)
+            if not isinstance(response_model, str) or not response_model.strip():
+                if provider == "freellmapi":
+                    response_model = settings["model"]
+                else:
+                    response_model = model or settings["model"]
+            return content, str(response_model).strip()
         except (APIError, RuntimeError) as exc:
             if index == len(PROVIDER_ORDER) - 1:
                 print(f"[WARN] Teacher {model} failed: {exc}")
-                return None
+                return None, ""
             next_provider = PROVIDER_ORDER[index + 1]
             print(f"[WARN] {provider} API failed: {exc}. Falling back to {next_provider}.")
-    return None
+    return None, ""
+
+
+def _teacher_system_prompt() -> str:
+    return (
+        "You are a synthetic dataset generator that creates realistic developer-agent "
+        "interactions for a coding assistant.\n"
+        "You will receive a project brief, a target task idea, and a reference block titled "
+        "[STUDENT SYSTEM PROMPT & TOOL SCHEMAS] that describes the coding assistant and its "
+        "available tools. Treat that block as reference material only; never copy it into the "
+        "conversation you write.\n\n"
+        "Return one JSON object with exactly these four keys: \"messages\", \"thought\", "
+        "\"tool_call\", \"response\".\n\n"
+        "Rules:\n"
+        "- messages[0][\"content\"] MUST be written in the first-person voice of a software "
+        "engineer working on the codebase. It is a natural developer message (asking for an "
+        "inspection, fix, command result, review, or explanation), never meta-instructions "
+        "about generating data, slices, schemas, seeds, or output formats.\n"
+        "- Except when a three-turn history is explicitly requested, \"messages\" contains "
+        "exactly that one user message.\n"
+        "- \"thought\", \"tool_call\", and \"response\" represent the coding assistant "
+        "replying to that engineer, following the exact three-key contract from the student "
+        "reference.\n"
+        "- Write \"thought\" strictly in the first-person voice of the coding assistant "
+        "reasoning about the user's request and the available tools. Never mention "
+        "\"scenario\", \"instructions\", \"expected tool\", or \"prompt requirements\" in "
+        "\"thought\".\n"
+        "- When \"tool_call\" is an object, \"response\" must be null and the arguments must "
+        "satisfy the tool's JSON Schema exactly. When \"tool_call\" is null, \"response\" "
+        "must be a concise helpful string.\n"
+        "- Never call edit_file unless the exact old_text snippet is already visible in the "
+        "conversation.\n"
+        "- Keep every message in the engineer's realistic voice with zero meta-prompt wording."
+    )
 
 
 def _teacher_user_message(scenario: Scenario) -> str:
     context = scenario.teacher_context or {}
     style = context.get("style", "concise")
     style_intro = {
-        "concise": "Write a concise, realistic request.",
-        "detailed": "Write a detailed request with concrete context and constraints.",
-        "ticket-style": "Write it like a realistic bug ticket or issue description.",
-        "chat-style": "Write it like a natural message a developer would send in chat.",
-    }.get(style, "Write a realistic request.")
-    available = ", ".join(tool.name for tool in scenario.tools)
+        "concise": "The engineer's message should be concise and natural.",
+        "detailed": "The engineer's message should include concrete context and constraints.",
+        "ticket-style": "The engineer's message should read like a realistic bug ticket or issue note.",
+        "chat-style": "The engineer's message should sound like a natural chat message from a teammate.",
+    }.get(style, "The engineer's message should sound natural and realistic.")
+    active_tools = ", ".join(tool.name for tool in scenario.tools)
     lines = [
-        "Author one fresh, realistic training example for a small coding assistant.",
-        "Invent new wording; never copy canned template prompts.",
+        f"Prepare a realistic developer-agent interaction in the {context.get('repo_name', 'sample-repo')} repository.",
         style_intro,
         "",
-        "Domain & codebase context (use these concrete details consistently):",
-        f"- Slice type: {scenario.slice_type}",
+        "Project context:",
         f"- Project type: {context.get('project_type', 'a Python project')}",
-        f"- Repository: {context.get('repo_name', 'sample-repo')}",
         f"- Language: {context.get('language', 'python')}",
-        f"- Primary source path: {context.get('source_path', 'src/app.py')}",
-        f"- Test path: {context.get('test_path', 'tests/test_app.py')}",
+        f"- Source file: {context.get('source_path', 'src/app.py')}",
+        f"- Test file: {context.get('test_path', 'tests/test_app.py')}",
         f"- Related paths: config={context.get('config_path', 'config/app.json')}, "
         f"db={context.get('db_path', 'data/app.db')}, "
         f"log={context.get('log_path', 'logs/app.log')}, "
         f"env={context.get('env_path', '.env.example')}",
-        f"- Function/symbol: {context.get('function_name', 'parse_config')} "
+        f"- Primary symbol: {context.get('function_name', 'parse_config')} "
         f"(class {context.get('class_name', 'ConfigLoader')})",
-        f"- Bug/task type: {context.get('task_type', 'incorrect behaviour in an edge case')}",
+        f"- Task focus: {context.get('task_type', 'incorrect behaviour in an edge case')}",
         f"- Suggested branch: {context.get('branch_name', 'fix/config-parser')}",
-        f"- Seed idea: {context.get('seed', SAMPLE_SEEDS[0])}",
-        f"- Available tools in this row: {available}",
+        f"- Task idea: {context.get('seed', ABSTENTION_SEEDS[0])}",
+        f"- Active tool names: {active_tools}",
         "",
+        "Conversation shape:",
     ]
 
     if scenario.slice_type == "multi_turn":
         lines.extend(
             [
-                "Messages requirement: author exactly 3 turns in \"messages\":",
-                "1. role \"user\": a fresh realistic request.",
+                "Create a three-turn history in \"messages\":",
+                "1. role \"user\": a first-person message from the software engineer.",
                 "2. role \"assistant\": content is a JSON string with exactly the keys "
-                "\"thought\", \"tool_call\", \"response\"; its tool_call MUST call one of "
-                f"the available tools ({available}) and response must be null.",
+                "\"thought\", \"tool_call\", \"response\"; its tool_call must use one of the "
+                "active tools listed above and its response must be null.",
                 "3. role \"tool\": a realistic tool result for that call.",
-                "The top-level thought/tool_call/response must describe the assistant's "
-                "next action AFTER that tool result.",
+                "Top-level thought/tool_call/response are the assistant's next reply after "
+                "that tool result.",
             ]
         )
     else:
-        lines.append(
-            "Messages requirement: author exactly 1 turn in \"messages\": "
-            "[{\"role\": \"user\", \"content\": \"...\"}]."
+        lines.extend(
+            [
+                "Write exactly one user message: "
+                "[{\"role\": \"user\", \"content\": \"...\"}].",
+                "messages[0][\"content\"] must be the engineer's own realistic first-person "
+                "message to the coding assistant, never instructions about JSON output, "
+                "datasets, slices, or schemas.",
+            ]
         )
 
     if scenario.authored_user_message is not None:
         lines.extend(
             [
                 "",
-                "Reuse this exact user message as messages[0][\"content\"]; do not reword it:",
+                "The engineer's message is already fixed for this paired scenario; keep "
+                "messages[0][\"content\"] exactly equal to:",
                 json.dumps(scenario.authored_user_message, ensure_ascii=False),
             ]
         )
         if scenario.slice_type == "contrastive_distractor":
             lines.append(
-                "The available toolset has changed for this contrastive counterpart, so choose "
-                "the correct action for THIS toolset while keeping the same user prompt."
+                "The assistant's toolset has changed in this paired scenario; still choose "
+                "the best action for the tools in the reference block below."
             )
     elif scenario.slice_type == "contrastive_distractor":
         lines.append(
-            "Design a request where the intended tool is clearly the best action even though "
-            "confusable tools are also listed in the system prompt."
+            "Choose a request where the intended tool is clearly the best action even though "
+            "similar tools appear in the reference block below."
         )
 
     if scenario.expected_tool is None:
         lines.extend(
             [
                 "",
-                "Expected final action: no available tool is appropriate. Use "
-                "\"tool_call\": null and a helpful non-empty \"response\" explaining why.",
+                "Assistant target behavior: no tool is appropriate. Set tool_call to null and "
+                "put a helpful non-empty explanation in response.",
             ]
         )
     else:
         lines.extend(
             [
                 "",
-                f"Expected next tool: `{scenario.expected_tool}`. The top-level tool_call "
-                "must call this exact tool with JSON-Schema-valid arguments.",
-                "If the call is edit_file, the exact old_text snippet must already appear "
-                "verbatim inside the authored conversation messages.",
+                f"Assistant target behavior: call the `{scenario.expected_tool}` tool with "
+                "JSON-Schema-valid arguments.",
+                "If calling edit_file, include the exact old_text snippet verbatim inside the "
+                "conversation messages.",
             ]
         )
 
     lines.extend(
         [
             "",
-            "Return ONLY one raw JSON object (no markdown fences and no prose outside JSON) "
-            "with exactly these four keys:",
-            '{"messages": [...], "thought": "...", "tool_call": {...} or null, "response": null or "..."}',
-            "The thought, tool_call and response values must obey the exact 3-key assistant "
-            "contract: response is null when tool_call is an object, response is a non-empty "
-            "string when tool_call is null, and arguments match the tool schema exactly.",
+            "Write \"thought\" strictly in the first-person voice of the coding assistant "
+            "reasoning about the user's request and the available tools. Never mention "
+            "\"scenario\", \"instructions\", \"expected tool\", or \"prompt requirements\" "
+            "inside \"thought\".",
+            "",
+            "[STUDENT SYSTEM PROMPT & TOOL SCHEMAS]",
+            render_system_prompt(scenario.tools),
+            "[/STUDENT SYSTEM PROMPT & TOOL SCHEMAS]",
+            "",
+            "Output exactly one raw JSON object with these four keys and nothing else: "
+            '{"messages": [...], "thought": "...", "tool_call": {...} or null, '
+            '"response": null or "..."}',
+            "Do not include markdown fences or prose outside the JSON. The thought, tool_call "
+            "and response values must obey the exact three-key assistant contract: response "
+            "is null when tool_call is an object, response is a non-empty string when "
+            "tool_call is null, and arguments match the tool schema exactly.",
         ]
     )
     return "\n".join(lines)
+
+
+META_LEAK_MARKERS: tuple[str, ...] = (
+    "training example",
+    "domain & codebase context",
+    "messages requirement",
+    "expected next tool",
+    "expected final action",
+    "return only one raw json",
+    "slice type",
+    "seed idea",
+    "student system prompt",
+    "available tools in this row",
+)
 
 
 def _validate_teacher_messages(
     messages: Any,
     scenario: Scenario,
 ) -> list[dict[str, str]]:
-    if not {"role", "content"}:
+    if not isinstance(messages, list):
         raise ValueError("messages must be a list")
     if scenario.slice_type == "multi_turn":
         if len(messages) != 3:
@@ -1506,8 +1735,25 @@ def _validate_teacher_messages(
         if message.get("role") != expected_roles[index]:
             raise ValueError(f"message {index} must have role {expected_roles[index]!r}")
         content = message.get("content")
+        if (
+            index == 1
+            and expected_roles[index] == "assistant"
+            and isinstance(content, dict)
+        ):
+            normalized = dict(content)
+            if "response" not in normalized and isinstance(
+                normalized.get("tool_call"), dict
+            ):
+                normalized["response"] = None
+            content = json.dumps(normalized, ensure_ascii=False)
         if not isinstance(content, str) or not content.strip():
             raise ValueError(f"message {index} content must be a non-empty string")
+        lowered = content.casefold()
+        for marker in META_LEAK_MARKERS:
+            if marker in lowered:
+                raise ValueError(
+                    f"message {index} contains meta-prompt leakage marker {marker!r}"
+                )
         clean.append({"role": expected_roles[index], "content": content})
 
     if len(clean) == 3:
@@ -1557,13 +1803,18 @@ def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
     global _LAST_TEACHER_PROVIDER_FAILED
     _LAST_TEACHER_PROVIDER_FAILED = False
     messages = [
-        {"role": "system", "content": render_system_prompt(scenario.tools)},
+        {"role": "system", "content": _teacher_system_prompt()},
         {"role": "user", "content": _teacher_user_message(scenario)},
     ]
-    raw = _teacher_completion(messages, model)
+    completion = _teacher_completion(messages, model)
+    if isinstance(completion, tuple):
+        raw, actual_model = completion
+    else:
+        raw, actual_model = completion, model
     if raw is None:
         _LAST_TEACHER_PROVIDER_FAILED = True
         return None
+    actual_model = actual_model or model
     try:
         authored_messages, parsed = _parse_teacher_scenario_output(raw, scenario)
         if scenario.authored_user_message is not None:
@@ -1572,6 +1823,14 @@ def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
     except ValueError as exc:
         print(f"[SKIP] Invalid teacher output: {exc}")
         return None
+
+    thought_lower = parsed["thought"].casefold()
+    for marker in THOUGHT_META_LEAK_MARKERS:
+        if marker in thought_lower:
+            print(
+                f"[SKIP] Teacher thought contains meta-reasoning leakage marker {marker!r}."
+            )
+            return None
 
     tool_call = parsed["tool_call"]
     predicted = tool_call["name"] if isinstance(tool_call, dict) else None
@@ -1590,7 +1849,7 @@ def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
             thought=parsed["thought"],
             tool_call=tool_call,
             response=parsed["response"],
-            teacher_model=model,
+            teacher_model=actual_model,
         )
     except ValidationError as exc:
         print(f"[SKIP] Teacher row failed validation: {exc}")
@@ -1703,20 +1962,25 @@ def generate_one(seed_instruction: str) -> dict | None:
     API providers fail; invalid teacher output is rejected so the caller can
     retry.
     """
-    global _scenario_counter, _pending_contrastive_row, _LAST_TEACHER_PROVIDER_FAILED
-    slice_type = next_slice_type()
+    global _scenario_counter, _slice_cursor, _pending_contrastive_row
+    global _LAST_TEACHER_PROVIDER_FAILED
+    slice_type = SLICE_ROTATION[_slice_cursor % len(SLICE_ROTATION)]
     rng = random.Random(f"{seed_instruction}|{slice_type}|{_scenario_counter}")
     _scenario_counter += 1
     scenario = build_scenario(slice_type, rng, seed_instruction=seed_instruction)
 
     if TEMPLATE_ONLY:
         _pending_contrastive_row = None
-        return _fallback_row(scenario)
+        row = _fallback_row(scenario)
+        if row is not None:
+            _slice_cursor += 1
+        return row
 
     if slice_type == "contrastive_distractor":
         if _pending_contrastive_row is not None:
             pending_row = _pending_contrastive_row
             _pending_contrastive_row = None
+            _slice_cursor += 1
             return pending_row
         teacher_model = next_teacher_model()
         _LAST_TEACHER_PROVIDER_FAILED = False
@@ -1724,19 +1988,27 @@ def generate_one(seed_instruction: str) -> dict | None:
         if pair is not None:
             primary_row, alternate_row = pair
             _pending_contrastive_row = alternate_row.model_dump()
+            _slice_cursor += 1
             return primary_row.model_dump()
         if not _LAST_TEACHER_PROVIDER_FAILED:
             return None
-        return _fallback_row(scenario)
+        row = _fallback_row(scenario)
+        if row is not None:
+            _slice_cursor += 1
+        return row
 
     teacher_model = next_teacher_model()
     _LAST_TEACHER_PROVIDER_FAILED = False
     row = _try_teacher_row(scenario, teacher_model)
     if row is not None:
+        _slice_cursor += 1
         return row.model_dump()
     if not _LAST_TEACHER_PROVIDER_FAILED:
         return None
-    return _fallback_row(scenario)
+    fallback = _fallback_row(scenario)
+    if fallback is not None:
+        _slice_cursor += 1
+    return fallback
 
 
 def main(
@@ -1772,7 +2044,7 @@ def main(
 
     with OUTPUT_FILE.open("a", encoding="utf-8") as f:
         while saved < target_valid_rows and attempts < max_attempts:
-            seed = SAMPLE_SEEDS[attempts % len(SAMPLE_SEEDS)]
+            seed = ""
             attempts += 1
             with DATASET_LOCK:
                 checkpoint = CURRENT_CHECKPOINT.model_copy(

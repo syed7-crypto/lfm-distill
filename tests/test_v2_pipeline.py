@@ -194,20 +194,26 @@ def make_scenario(
     )
 
 
-def fake_teacher_completion(messages: list[dict[str, str]], model: str) -> str:
+def fake_teacher_completion(
+    messages: list[dict[str, str]],
+    model: str,
+) -> tuple[str, str]:
     """Deterministic fake teacher that returns the complete 4-key object."""
     teacher_prompt = messages[-1]["content"]
-    expected_match = re.search(r"Expected next tool: `([a-z_]+)`", teacher_prompt)
+    expected_match = re.search(
+        r"Assistant target behavior: call the `([a-z_]+)` tool",
+        teacher_prompt,
+    )
     expected_tool = expected_match.group(1) if expected_match else None
     fixed_match = re.search(
-        r'Reuse this exact user message as messages\[0\]\["content"\]; do not reword it:\n(".*")',
+        r'keep messages\[0\]\["content"\] exactly equal to:\n(".*")',
         teacher_prompt,
     )
     if fixed_match:
         user_prompt = json.loads(fixed_match.group(1))
     else:
-        source_match = re.search(r"- Primary source path: (.+)", teacher_prompt)
-        function_match = re.search(r"- Function/symbol: (\S+)", teacher_prompt)
+        source_match = re.search(r"- Source file: (.+)", teacher_prompt)
+        function_match = re.search(r"- Primary symbol: (\S+)", teacher_prompt)
         source_path = source_match.group(1).strip() if source_match else "src/app.py"
         function_name = function_match.group(1).strip() if function_match else "parse_config"
         user_prompt = (
@@ -215,11 +221,6 @@ def fake_teacher_completion(messages: list[dict[str, str]], model: str) -> str:
             f"The current implementation is:\n{CODE_SNIPPET}\n"
             "Make the smallest correct change and explain what you checked."
         )
-        if expected_tool is None and "contrastive" in teacher_prompt:
-            user_prompt = (
-                f"Can you deploy the service related to {function_name} ({source_path}) to "
-                "our production cluster and roll back if pods crash?"
-            )
 
     args = (
         valid_tool_arguments(expected_tool, CODE_SNIPPET)
@@ -242,8 +243,8 @@ def fake_teacher_completion(messages: list[dict[str, str]], model: str) -> str:
         else "I cannot complete that request with the available tools."
     )
 
-    if "exactly 3 turns" in teacher_prompt:
-        tool_names = re.findall(r"^- ([a-z_]+):", messages[0]["content"], flags=re.MULTILINE)
+    if "Create a three-turn history" in teacher_prompt:
+        tool_names = re.findall(r"^- ([a-z_]+):", teacher_prompt, flags=re.MULTILINE)
         history_tool = tool_names[0] if tool_names else "read_file"
         history_payload = {
             "thought": "Inspect the project state before doing more work.",
@@ -261,7 +262,7 @@ def fake_teacher_completion(messages: list[dict[str, str]], model: str) -> str:
     else:
         authored_messages = [{"role": "user", "content": user_prompt}]
 
-    return json.dumps(
+    content = json.dumps(
         {
             "messages": authored_messages,
             "thought": final_thought,
@@ -270,6 +271,7 @@ def fake_teacher_completion(messages: list[dict[str, str]], model: str) -> str:
         },
         ensure_ascii=False,
     )
+    return content, "fake-teacher-model"
 
 
 # ---------------------------------------------------------------------------
@@ -559,6 +561,19 @@ def test_training_row_v2_enforces_mutual_exclusivity_and_argument_schema() -> No
         generator.TrainingRowV2.model_validate(make_row(prompt="Different user text entirely."))
 
 
+def test_training_row_v2_rejects_meta_reasoning_leaks_in_thought() -> None:
+    with pytest.raises(ValidationError, match="meta-reasoning leakage"):
+        generator.TrainingRowV2.model_validate(
+            make_row(thought="The scenario explicitly instructs me to call read_file.")
+        )
+
+    for marker in generator.THOUGHT_META_LEAK_MARKERS:
+        with pytest.raises(ValidationError, match="meta-reasoning leakage"):
+            generator.TrainingRowV2.model_validate(
+                make_row(thought=f"I should handle this {marker} request carefully.")
+            )
+
+
 def test_row_dedup_key_keeps_contrastive_pairs_with_different_tools() -> None:
     prompt = "Inspect src/app.py."
     row_a = make_row(
@@ -712,36 +727,58 @@ def test_teacher_authors_messages_and_parses_four_key_output(
     )
     captured: list[list[dict[str, str]]] = []
 
-    def fake_completion(messages: list[dict[str, str]], model: str) -> str:
+    def fake_completion(
+        messages: list[dict[str, str]],
+        model: str,
+    ) -> tuple[str, str]:
         captured.append(messages)
-        return json.dumps(
-            {
-                "messages": [{"role": "user", "content": authored_prompt}],
-                "thought": "The teacher-authored request maps to the expected tool.",
-                "tool_call": {
-                    "name": scenario.expected_tool,
-                    "arguments": valid_tool_arguments(scenario.expected_tool),
-                },
-                "response": None,
-            }
+        return (
+            json.dumps(
+                {
+                    "messages": [{"role": "user", "content": authored_prompt}],
+                    "thought": "The user wants the failing reconciliation logic fixed, so I should update the file.",
+                    "tool_call": {
+                        "name": scenario.expected_tool,
+                        "arguments": valid_tool_arguments(scenario.expected_tool),
+                    },
+                    "response": None,
+                }
+            ),
+            "teacher/actual-model",
         )
 
     monkeypatch.setattr(generator, "_teacher_completion", fake_completion)
-    row = generator._try_teacher_row(scenario, "teacher/test-model")
+    row = generator._try_teacher_row(scenario, "teacher/requested-model")
 
     assert row is not None
     assert row.prompt == authored_prompt
     assert row.messages == [{"role": "user", "content": authored_prompt}]
-    assert row.teacher_model == "teacher/test-model"
+    assert row.teacher_model == "teacher/actual-model"
     assert row.tool_call["name"] == scenario.expected_tool
     assert len(captured) == 1
+    system_prompt = captured[0][0]["content"]
     teacher_prompt = captured[0][-1]["content"]
+    assert system_prompt == generator._teacher_system_prompt()
+    assert "synthetic dataset generator" in system_prompt
+    assert "first-person" in system_prompt
+    assert "You are a precise local coding agent" not in system_prompt
+    assert "[STUDENT SYSTEM PROMPT & TOOL SCHEMAS]" in teacher_prompt
+    assert render_system_prompt(scenario.tools) in teacher_prompt
+    for meta_phrase in (
+        "training example",
+        "slice type",
+        "seed idea",
+        "domain & codebase context",
+        "messages requirement",
+        "canned template",
+    ):
+        assert meta_phrase not in teacher_prompt.casefold()
     assert scenario.expected_tool in teacher_prompt
     assert '"messages"' in teacher_prompt
     assert '"thought"' in teacher_prompt
     assert '"tool_call"' in teacher_prompt
     assert '"response"' in teacher_prompt
-    assert "exactly 1 turn" in teacher_prompt
+    assert "exactly one user message" in teacher_prompt
 
 
 def test_teacher_authors_multi_turn_history_with_tool_from_scenario(
@@ -763,22 +800,28 @@ def test_teacher_authors_multi_turn_history_with_tool_from_scenario(
     )
     captured: list[str] = []
 
-    def fake_completion(messages: list[dict[str, str]], model: str) -> str:
+    def fake_completion(
+        messages: list[dict[str, str]],
+        model: str,
+    ) -> tuple[str, str]:
         captured.append(messages[-1]["content"])
-        return json.dumps(
-            {
-                "messages": [
-                    {"role": "user", "content": user_prompt},
-                    {"role": "assistant", "content": assistant_history},
-                    {"role": "tool", "content": "Inspected src/orders.py successfully."},
-                ],
-                "thought": "The prior tool call succeeded, so run the tests next.",
-                "tool_call": {
-                    "name": "run_tests",
-                    "arguments": valid_tool_arguments("run_tests"),
-                },
-                "response": None,
-            }
+        return (
+            json.dumps(
+                {
+                    "messages": [
+                        {"role": "user", "content": user_prompt},
+                        {"role": "assistant", "content": assistant_history},
+                        {"role": "tool", "content": "Inspected src/orders.py successfully."},
+                    ],
+                    "thought": "The prior tool call succeeded, so run the tests next.",
+                    "tool_call": {
+                        "name": "run_tests",
+                        "arguments": valid_tool_arguments("run_tests"),
+                    },
+                    "response": None,
+                }
+            ),
+            "teacher/test-model",
         )
 
     monkeypatch.setattr(generator, "_teacher_completion", fake_completion)
@@ -789,8 +832,38 @@ def test_teacher_authors_multi_turn_history_with_tool_from_scenario(
     assert [message["role"] for message in row.messages] == ["user", "assistant", "tool"]
     assert row.prompt == user_prompt
     assert json.loads(row.messages[1]["content"])["tool_call"]["name"] == history_tool
-    assert "exactly 3 turns" in captured[0]
+    assert "Create a three-turn history" in captured[0]
     assert history_tool in captured[0]
+    assert "[STUDENT SYSTEM PROMPT & TOOL SCHEMAS]" in captured[0]
+
+
+def test_validate_teacher_messages_normalizes_multi_turn_dict_content() -> None:
+    scenario = make_scenario("multi_turn", "run_tests")
+    history_tool = scenario.tools[0].name
+    history_dict = {
+        "thought": "The orders module needs a closer look before running tests.",
+        "tool_call": {
+            "name": history_tool,
+            "arguments": valid_tool_arguments(history_tool),
+        },
+    }
+    clean = generator._validate_teacher_messages(
+        [
+            {"role": "user", "content": "Check the orders module and then run the tests."},
+            {"role": "assistant", "content": history_dict},
+            {"role": "tool", "content": "Inspected src/orders.py successfully."},
+        ],
+        scenario,
+    )
+
+    assert isinstance(clean[1]["content"], str)
+    parsed_history = json.loads(clean[1]["content"])
+    assert parsed_history["thought"] == history_dict["thought"]
+    assert parsed_history["tool_call"] == history_dict["tool_call"]
+    assert parsed_history["response"] is None
+    assert parse_and_validate_assistant_json(
+        clean[1]["content"], scenario.tools
+    )["response"] is None
 
 
 def test_teacher_output_validation_rejects_bad_contracts(
@@ -814,7 +887,7 @@ def test_teacher_output_validation_rejects_bad_contracts(
     monkeypatch.setattr(
         generator,
         "_teacher_completion",
-        lambda messages, model: json.dumps(edit_payload),
+        lambda messages, model: (json.dumps(edit_payload), "teacher/test-model"),
     )
     assert generator._try_teacher_row(edit_scenario, "teacher/test-model") is None
 
@@ -832,7 +905,7 @@ def test_teacher_output_validation_rejects_bad_contracts(
     monkeypatch.setattr(
         generator,
         "_teacher_completion",
-        lambda messages, model: json.dumps(exclusive_payload),
+        lambda messages, model: (json.dumps(exclusive_payload), "teacher/test-model"),
     )
     assert generator._try_teacher_row(read_scenario, "teacher/test-model") is None
 
@@ -867,9 +940,53 @@ def test_teacher_output_validation_rejects_bad_contracts(
     monkeypatch.setattr(
         generator,
         "_teacher_completion",
-        lambda messages, model: json.dumps(multi_payload),
+        lambda messages, model: (json.dumps(multi_payload), "teacher/test-model"),
     )
     assert generator._try_teacher_row(multi_scenario, "teacher/test-model") is None
+
+    # Thought must not leak meta-reasoning about the scenario or instructions.
+    leaked_payload = {
+        "messages": [{"role": "user", "content": "Read src/orders.py for me."}],
+        "thought": "The scenario explicitly instructs me to call the read_file tool.",
+        "tool_call": {
+            "name": "read_file",
+            "arguments": valid_tool_arguments("read_file"),
+        },
+        "response": None,
+    }
+    monkeypatch.setattr(
+        generator,
+        "_teacher_completion",
+        lambda messages, model: (json.dumps(leaked_payload), "teacher/test-model"),
+    )
+    assert generator._try_teacher_row(read_scenario, "teacher/test-model") is None
+
+
+def test_skipped_generate_one_attempt_does_not_drift_slice_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(generator, "TEMPLATE_ONLY", False)
+    generator.set_generation_position(2)
+    assert generator.SLICE_ROTATION[2] == "multi_turn"
+    seen_slices: list[str] = []
+
+    def fake_try_teacher_row(scenario: generator.Scenario, model: str):
+        seen_slices.append(scenario.slice_type)
+        if len(seen_slices) == 1:
+            return None
+        return generator._template_row(scenario)
+
+    monkeypatch.setattr(generator, "_try_teacher_row", fake_try_teacher_row)
+
+    assert generator.generate_one("") is None
+    assert generator._slice_cursor == 2
+    assert generator.SLICE_ROTATION[generator._slice_cursor] == "multi_turn"
+
+    row = generator.generate_one("")
+    assert row is not None
+    assert row["slice_type"] == "multi_turn"
+    assert generator._slice_cursor == 3
+    assert seen_slices == ["multi_turn", "multi_turn"]
 
 
 def test_contrastive_slice_generates_paired_rows_with_shared_prompt(
@@ -920,15 +1037,162 @@ def test_generate_one_rejects_invalid_teacher_output_and_falls_back_on_provider_
 ) -> None:
     monkeypatch.setattr(generator, "TEMPLATE_ONLY", False)
     generator.set_generation_position(0)
-    monkeypatch.setattr(generator, "_teacher_completion", lambda messages, model: "{bad json")
+    monkeypatch.setattr(
+        generator,
+        "_teacher_completion",
+        lambda messages, model: ("{bad json", "teacher/test-model"),
+    )
     assert generator.generate_one(generator.SAMPLE_SEEDS[0]) is None
 
     generator.set_generation_position(0)
-    monkeypatch.setattr(generator, "_teacher_completion", lambda messages, model: None)
+    monkeypatch.setattr(generator, "_teacher_completion", lambda messages, model: (None, ""))
     row = generator.generate_one(generator.SAMPLE_SEEDS[0])
     assert row is not None
     assert row["teacher_model"] == "template"
     assert row["slice_type"] == "dynamic_schema"
+
+
+def test_seeds_by_tool_covers_all_train_tools_and_drives_context() -> None:
+    assert set(generator.SEEDS_BY_TOOL) == TRAIN_TOOL_SET
+    for tool_name, seeds in generator.SEEDS_BY_TOOL.items():
+        assert 2 <= len(seeds) <= 3, tool_name
+        assert all(isinstance(seed, str) and seed.strip() for seed in seeds)
+
+    for tool_name in TRAIN_TOOL_NAMES:
+        context = generator._build_teacher_context(
+            random.Random(31),
+            "dynamic_schema",
+            expected_tool=tool_name,
+        )
+        assert context["seed"] in generator.SEEDS_BY_TOOL[tool_name]
+
+    override_context = generator._build_teacher_context(
+        random.Random(31),
+        "dynamic_schema",
+        "Custom explicit override task",
+        expected_tool="read_file",
+    )
+    assert override_context["seed"] == "Custom explicit override task"
+
+    abstention_context = generator._build_teacher_context(
+        random.Random(31),
+        "abstention",
+        expected_tool=None,
+    )
+    assert abstention_context["seed"] in generator.ABSTENTION_SEEDS
+
+    for index in range(12):
+        scenario = generator.build_scenario("dynamic_schema", random.Random(400 + index))
+        assert scenario.expected_tool is not None
+        assert scenario.teacher_context["seed"] in generator.SEEDS_BY_TOOL[scenario.expected_tool]
+
+
+def test_teacher_messages_reject_meta_prompt_leakage() -> None:
+    scenario = make_scenario("dynamic_schema", "read_file")
+    with pytest.raises(ValueError, match="messages must be a list"):
+        generator._validate_teacher_messages("not a list", scenario)
+
+    leakage_markers = [
+        "training example",
+        "domain & codebase context",
+        "messages requirement",
+        "expected next tool",
+        "expected final action",
+        "return only one raw json",
+        "slice type",
+        "seed idea",
+        "student system prompt",
+        "available tools in this row",
+    ]
+    for marker in leakage_markers:
+        with pytest.raises(ValueError, match="meta-prompt leakage"):
+            generator._validate_teacher_messages(
+                [{"role": "user", "content": f"Please handle this {marker} quickly."}],
+                scenario,
+            )
+
+    # Extra message metadata is tolerated while role/content are still validated.
+    clean = generator._validate_teacher_messages(
+        [
+            {
+                "role": "user",
+                "content": "Can you read the orders module for me?",
+                "timestamp": "2026-01-01T00:00:00Z",
+            }
+        ],
+        scenario,
+    )
+    assert clean == [{"role": "user", "content": "Can you read the orders module for me?"}]
+
+
+def test_teacher_completion_records_active_fallback_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(generator, "PROVIDER_ORDER", ["openrouter", "freellmapi"])
+    original_settings = generator.PROVIDER_SETTINGS
+    patched_settings = dict(original_settings)
+    patched_settings["openrouter"] = {
+        **original_settings.get("openrouter", {}),
+        "model": "openrouter/unused-model",
+    }
+    patched_settings["freellmapi"] = {
+        **original_settings.get("freellmapi", {}),
+        "model": "gpt-oss-120b",
+    }
+    monkeypatch.setattr(generator, "PROVIDER_SETTINGS", patched_settings)
+
+    calls: list[str] = []
+
+    def fake_request_completion(provider: str, messages: list[dict[str, str]], model: str | None = None):
+        calls.append(provider)
+        if provider == "openrouter":
+            raise RuntimeError("primary provider unavailable")
+        content, _ = fake_teacher_completion(messages, model or "")
+        return type(
+            "FakeResponse",
+            (),
+            {
+                "choices": [
+                    type(
+                        "FakeChoice",
+                        (),
+                        {"message": type("FakeMessage", (), {"content": content})()},
+                    )()
+                ],
+                "model": None,
+            },
+        )()
+
+    monkeypatch.setattr(generator, "request_completion", fake_request_completion)
+    scenario = make_scenario("dynamic_schema", "read_file")
+    row = generator._try_teacher_row(scenario, "openrouter/unused-model")
+
+    assert row is not None
+    assert calls == ["openrouter", "freellmapi"]
+    assert row.teacher_model == patched_settings["freellmapi"]["model"]
+
+    # An explicit response.model takes precedence when the provider reports it.
+    def direct_provider(provider: str, messages: list[dict[str, str]], model: str | None = None):
+        return type(
+            "FakeResponse",
+            (),
+            {
+                "choices": [
+                    type(
+                        "FakeChoice",
+                        (),
+                        {"message": type("FakeMessage", (), {"content": "ok"})()},
+                    )()
+                ],
+                "model": "provider/reported-model",
+            },
+        )()
+
+    monkeypatch.setattr(generator, "request_completion", direct_provider)
+    content, actual_model = generator._teacher_completion(
+        [{"role": "user", "content": "hello"}],
+        "openrouter/unused-model",
+    )
+    assert content == "ok"
+    assert actual_model == "provider/reported-model"
 
 
 def test_teacher_model_rotation_parses_env(monkeypatch: pytest.MonkeyPatch) -> None:
