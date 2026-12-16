@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from prompt_format import parse_and_validate_assistant_json, render_system_prompt
 from tools_catalog import (
+    DISTRACTOR_GROUPS,
     TRAIN_TOOL_NAMES,
     ToolSpec,
     get_tool,
@@ -680,6 +681,193 @@ ABSTENTION_CASES: list[AbstentionCase] = [
 ]
 
 
+PROJECT_PROFILES: list[dict[str, str]] = [
+    {
+        "project_type": "a FastAPI REST service",
+        "language": "python",
+        "extension": ".py",
+        "source_root": "app",
+        "test_root": "tests",
+    },
+    {
+        "project_type": "a Python CLI tool built with argparse",
+        "language": "python",
+        "extension": ".py",
+        "source_root": "src",
+        "test_root": "tests",
+    },
+    {
+        "project_type": "a SQLite data pipeline",
+        "language": "python",
+        "extension": ".py",
+        "source_root": "pipelines",
+        "test_root": "tests",
+    },
+    {
+        "project_type": "a Node/TypeScript package",
+        "language": "typescript",
+        "extension": ".ts",
+        "source_root": "src",
+        "test_root": "test",
+    },
+    {
+        "project_type": "a Go command-line utility",
+        "language": "go",
+        "extension": ".go",
+        "source_root": "cmd",
+        "test_root": "internal",
+    },
+    {
+        "project_type": "a Rust utility crate",
+        "language": "rust",
+        "extension": ".rs",
+        "source_root": "src",
+        "test_root": "tests",
+    },
+    {
+        "project_type": "a Django web application",
+        "language": "python",
+        "extension": ".py",
+        "source_root": "webapp",
+        "test_root": "tests",
+    },
+    {
+        "project_type": "a Flask microservice",
+        "language": "python",
+        "extension": ".py",
+        "source_root": "service",
+        "test_root": "tests",
+    },
+]
+
+REPO_ADJECTIVES = [
+    "brisk", "cobalt", "harbor", "lumen", "mosaic", "northstar", "orbit",
+    "quartz", "ripple", "signal", "timber", "velvet", "willow", "zephyr",
+]
+REPO_NOUNS = [
+    "ledger", "gateway", "planner", "indexer", "sync", "router", "worker",
+    "collector", "tracker", "server", "client", "toolkit", "pipeline", "store",
+]
+DIRECTORY_WORDS = [
+    "api", "auth", "billing", "core", "data", "domain", "etl", "handlers",
+    "ingest", "internal", "jobs", "models", "ops", "orders", "payments",
+    "reports", "routing", "search", "storage", "sync", "tasks", "users",
+    "webhooks", "workers",
+]
+MODULE_WORDS = [
+    "accounts", "archive", "audit", "batch", "cache", "catalog", "client",
+    "config", "cursor", "dispatch", "events", "export", "filter", "flush",
+    "gateway", "import", "index", "inventory", "loader", "merge", "metrics",
+    "orders", "parser", "pricing", "queue", "retry", "router", "runner",
+    "schema", "session", "shipping", "storage", "token", "upload", "webhook",
+    "worker",
+]
+FUNCTION_VERBS = [
+    "build", "cancel", "collect", "compute", "convert", "create", "decode",
+    "dispatch", "enrich", "export", "fetch", "filter", "flush", "format",
+    "handle", "import", "index", "load", "merge", "normalize", "parse",
+    "process", "publish", "render", "resolve", "retry", "route", "serialize",
+    "sync", "transform", "validate", "verify",
+]
+FUNCTION_NOUNS = [
+    "account", "batch", "cache", "config", "cursor", "event", "export",
+    "invoice", "job", "ledger", "manifest", "order", "payload", "permission",
+    "price", "record", "report", "request", "response", "retry", "session",
+    "shipment", "snapshot", "token", "upload", "user", "webhook", "worker",
+]
+TASK_TYPES = [
+    "off-by-one loop error", "KeyError on a missing config field",
+    "incorrect default CLI argument", "empty-input crash",
+    "stale cache invalidation bug", "race condition in a background worker",
+    "wrong sort order in a report query", "unvalidated request payload",
+    "unhandled timeout in an HTTP client", "duplicate rows during an import",
+    "timezone conversion bug", "memory leak from retained references",
+    "broken pagination cursor", "incorrect path normalization",
+    "missing dependency in the manifest", "flaky test from shared state",
+    "unsafe file overwrite", "regression in a parser edge case",
+]
+REPO_EXTRA_WORDS = [
+    "alpha", "beta", "delta", "east", "fast", "green", "light", "main",
+    "mini", "next", "prime", "quick", "smart", "solar", "stable", "tiny",
+]
+
+_used_context_paths: set[str] = set()
+_used_context_symbols: set[str] = set()
+
+
+def _build_teacher_context(
+    rng: random.Random,
+    slice_type: SliceType,
+    seed_instruction: str = "",
+) -> dict[str, str]:
+    """Generate fresh project, path, symbol and task context for a teacher call."""
+    profile = rng.choice(PROJECT_PROFILES)
+    extension = profile["extension"]
+    source_root = profile["source_root"]
+    test_root = profile["test_root"]
+
+    source_path = ""
+    file_stem = ""
+    for _ in range(200):
+        directory = rng.choice(DIRECTORY_WORDS)
+        file_stem = f"{rng.choice(MODULE_WORDS)}_{rng.choice(MODULE_WORDS)}"
+        candidate = f"{source_root}/{directory}/{file_stem}{extension}"
+        if candidate not in _used_context_paths:
+            source_path = candidate
+            break
+    if not source_path:
+        source_path = (
+            f"{source_root}/{directory}/{file_stem}_{rng.randrange(1000, 99999)}{extension}"
+        )
+    _used_context_paths.add(source_path)
+
+    if extension == ".go":
+        test_path = f"{test_root}/{file_stem}_test.go"
+    elif extension == ".rs":
+        test_path = f"{test_root}/{file_stem}_test.rs"
+    elif extension in {".js", ".ts"}:
+        test_path = f"{test_root}/{file_stem}.test{extension}"
+    else:
+        test_path = f"{test_root}/test_{file_stem}{extension}"
+
+    function_name = ""
+    for _ in range(200):
+        candidate = f"{rng.choice(FUNCTION_VERBS)}_{rng.choice(FUNCTION_NOUNS)}"
+        if candidate not in _used_context_symbols:
+            function_name = candidate
+            break
+    if not function_name:
+        function_name = f"{rng.choice(FUNCTION_VERBS)}_{rng.randrange(100, 9999)}"
+    _used_context_symbols.add(function_name)
+
+    class_name = "".join(part.capitalize() for part in file_stem.split("_")) + "Handler"
+    repo_name = f"{rng.choice(REPO_ADJECTIVES)}-{rng.choice(REPO_NOUNS)}"
+    task_type = rng.choice(TASK_TYPES)
+    branch_prefix = rng.choice(["fix", "bugfix", "hotfix", "chore", "feat"])
+    branch_slug = function_name.replace("_", "-")[:28]
+    seed = seed_instruction.strip() or rng.choice(SAMPLE_SEEDS)
+    data_word = rng.choice(MODULE_WORDS)
+    config_word = rng.choice(MODULE_WORDS)
+    log_word = rng.choice(MODULE_WORDS)
+    return {
+        "project_type": profile["project_type"],
+        "language": profile["language"],
+        "repo_name": repo_name,
+        "source_path": source_path,
+        "test_path": test_path,
+        "function_name": function_name,
+        "class_name": class_name,
+        "task_type": task_type,
+        "branch_name": f"{branch_prefix}/{branch_slug}",
+        "config_path": f"config/{config_word}.json",
+        "db_path": f"data/{data_word}.sqlite3",
+        "log_path": f"logs/{log_word}.log",
+        "env_path": f"{rng.choice(['config', 'deploy', '.'])}/.env.example",
+        "seed": seed,
+        "style": rng.choice(["concise", "detailed", "ticket-style", "chat-style"]),
+    }
+
+
 @dataclass(frozen=True)
 class Scenario:
     slice_type: SliceType
@@ -689,24 +877,49 @@ class Scenario:
     tool_call: dict[str, Any] | None
     response: str | None
     expected_tool: str | None
+    teacher_context: dict[str, str] = field(default_factory=dict)
+    authored_user_message: str | None = None
 
 
-SLICE_ROTATION: list[SliceType] = (
-    ["dynamic_schema"] * 9
-    + ["contrastive_distractor"] * 5
-    + ["multi_turn"] * 3
-    + ["abstention"] * 3
-)
+# Interleaved 20-step rotation preserving the 9 / 5 / 3 / 3 slice mix
+# (45% dynamic_schema, 25% contrastive_distractor, 15% multi_turn, 15% abstention).
+SLICE_ROTATION: list[SliceType] = [
+    "dynamic_schema",
+    "contrastive_distractor",
+    "multi_turn",
+    "abstention",
+    "dynamic_schema",
+    "contrastive_distractor",
+    "dynamic_schema",
+    "multi_turn",
+    "dynamic_schema",
+    "abstention",
+    "contrastive_distractor",
+    "dynamic_schema",
+    "multi_turn",
+    "contrastive_distractor",
+    "dynamic_schema",
+    "abstention",
+    "dynamic_schema",
+    "contrastive_distractor",
+    "dynamic_schema",
+    "dynamic_schema",
+]
 _slice_cursor = 0
 _scenario_counter = 0
 _teacher_cursor = 0
+_pending_contrastive_row: dict[str, Any] | None = None
+_LAST_TEACHER_PROVIDER_FAILED = False
 
 
 def set_generation_position(rows_saved: int) -> None:
     """Align the slice rotation with already-saved rows when resuming."""
-    global _slice_cursor, _scenario_counter
+    global _slice_cursor, _scenario_counter, _pending_contrastive_row
     _slice_cursor = rows_saved % len(SLICE_ROTATION)
     _scenario_counter = rows_saved
+    _pending_contrastive_row = None
+    _used_context_paths.clear()
+    _used_context_symbols.clear()
 
 
 def next_slice_type() -> SliceType:
@@ -778,9 +991,19 @@ def _ensure_tool_absent(tools: list[ToolSpec], name: str | None, rng: random.Ran
     return [replacement if tool.name == name else tool for tool in tools]
 
 
-def build_scenario(slice_type: SliceType, rng: random.Random) -> Scenario:
-    """Build a deterministic scenario for one of the four v2 slices."""
+def build_scenario(
+    slice_type: SliceType,
+    rng: random.Random,
+    seed_instruction: str = "",
+) -> Scenario:
+    """Build a deterministic fallback scenario and fresh teacher context.
+
+    The static messages/tool_call/response are used only by ``_template_row``
+    as an offline fallback. Teachers receive ``teacher_context`` and author
+    fresh prompts and multi-turn histories for every call.
+    """
     k = rng.randint(4, 7)
+    teacher_context = _build_teacher_context(rng, slice_type, seed_instruction)
 
     if slice_type == "dynamic_schema":
         name = rng.choice(TRAIN_TOOL_NAMES)
@@ -794,6 +1017,7 @@ def build_scenario(slice_type: SliceType, rng: random.Random) -> Scenario:
             tool_call={"name": name, "arguments": dict(template.arguments)},
             response=None,
             expected_tool=name,
+            teacher_context=teacher_context,
         )
 
     if slice_type == "contrastive_distractor":
@@ -808,6 +1032,7 @@ def build_scenario(slice_type: SliceType, rng: random.Random) -> Scenario:
             tool_call={"name": name, "arguments": dict(template.arguments)},
             response=None,
             expected_tool=name,
+            teacher_context=teacher_context,
         )
 
     if slice_type == "multi_turn":
@@ -826,6 +1051,7 @@ def build_scenario(slice_type: SliceType, rng: random.Random) -> Scenario:
             ),
             response=case.response,
             expected_tool=case.expected_tool,
+            teacher_context=teacher_context,
         )
 
     case = rng.choice(ABSTENTION_CASES)
@@ -839,6 +1065,7 @@ def build_scenario(slice_type: SliceType, rng: random.Random) -> Scenario:
         tool_call=None,
         response=case.response,
         expected_tool=None,
+        teacher_context=teacher_context,
     )
 
 
@@ -1150,36 +1377,203 @@ def _teacher_completion(messages: list[dict[str, str]], model: str) -> str | Non
 
 
 def _teacher_user_message(scenario: Scenario) -> str:
-    transcript = "\n".join(
-        f"{message['role'].upper()}: {message['content']}" for message in scenario.messages
-    )
-    if scenario.expected_tool is None:
-        hint = (
-            "No available tool is appropriate for this step. Use \"tool_call\": null "
-            "and a helpful \"response\"."
+    context = scenario.teacher_context or {}
+    style = context.get("style", "concise")
+    style_intro = {
+        "concise": "Write a concise, realistic request.",
+        "detailed": "Write a detailed request with concrete context and constraints.",
+        "ticket-style": "Write it like a realistic bug ticket or issue description.",
+        "chat-style": "Write it like a natural message a developer would send in chat.",
+    }.get(style, "Write a realistic request.")
+    available = ", ".join(tool.name for tool in scenario.tools)
+    lines = [
+        "Author one fresh, realistic training example for a small coding assistant.",
+        "Invent new wording; never copy canned template prompts.",
+        style_intro,
+        "",
+        "Domain & codebase context (use these concrete details consistently):",
+        f"- Slice type: {scenario.slice_type}",
+        f"- Project type: {context.get('project_type', 'a Python project')}",
+        f"- Repository: {context.get('repo_name', 'sample-repo')}",
+        f"- Language: {context.get('language', 'python')}",
+        f"- Primary source path: {context.get('source_path', 'src/app.py')}",
+        f"- Test path: {context.get('test_path', 'tests/test_app.py')}",
+        f"- Related paths: config={context.get('config_path', 'config/app.json')}, "
+        f"db={context.get('db_path', 'data/app.db')}, "
+        f"log={context.get('log_path', 'logs/app.log')}, "
+        f"env={context.get('env_path', '.env.example')}",
+        f"- Function/symbol: {context.get('function_name', 'parse_config')} "
+        f"(class {context.get('class_name', 'ConfigLoader')})",
+        f"- Bug/task type: {context.get('task_type', 'incorrect behaviour in an edge case')}",
+        f"- Suggested branch: {context.get('branch_name', 'fix/config-parser')}",
+        f"- Seed idea: {context.get('seed', SAMPLE_SEEDS[0])}",
+        f"- Available tools in this row: {available}",
+        "",
+    ]
+
+    if scenario.slice_type == "multi_turn":
+        lines.extend(
+            [
+                "Messages requirement: author exactly 3 turns in \"messages\":",
+                "1. role \"user\": a fresh realistic request.",
+                "2. role \"assistant\": content is a JSON string with exactly the keys "
+                "\"thought\", \"tool_call\", \"response\"; its tool_call MUST call one of "
+                f"the available tools ({available}) and response must be null.",
+                "3. role \"tool\": a realistic tool result for that call.",
+                "The top-level thought/tool_call/response must describe the assistant's "
+                "next action AFTER that tool result.",
+            ]
         )
     else:
-        hint = f"The intended next tool is {scenario.expected_tool}."
-    return (
-        "Create one synthetic training example from the conversation below.\n"
-        "Use only the available tools listed in the system prompt.\n\n"
-        f"Conversation:\n{transcript}\n\n"
-        f"{hint}\n"
-        "Return the next assistant JSON object with exactly three keys: "
-        '"thought", "tool_call", "response".'
+        lines.append(
+            "Messages requirement: author exactly 1 turn in \"messages\": "
+            "[{\"role\": \"user\", \"content\": \"...\"}]."
+        )
+
+    if scenario.authored_user_message is not None:
+        lines.extend(
+            [
+                "",
+                "Reuse this exact user message as messages[0][\"content\"]; do not reword it:",
+                json.dumps(scenario.authored_user_message, ensure_ascii=False),
+            ]
+        )
+        if scenario.slice_type == "contrastive_distractor":
+            lines.append(
+                "The available toolset has changed for this contrastive counterpart, so choose "
+                "the correct action for THIS toolset while keeping the same user prompt."
+            )
+    elif scenario.slice_type == "contrastive_distractor":
+        lines.append(
+            "Design a request where the intended tool is clearly the best action even though "
+            "confusable tools are also listed in the system prompt."
+        )
+
+    if scenario.expected_tool is None:
+        lines.extend(
+            [
+                "",
+                "Expected final action: no available tool is appropriate. Use "
+                "\"tool_call\": null and a helpful non-empty \"response\" explaining why.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                f"Expected next tool: `{scenario.expected_tool}`. The top-level tool_call "
+                "must call this exact tool with JSON-Schema-valid arguments.",
+                "If the call is edit_file, the exact old_text snippet must already appear "
+                "verbatim inside the authored conversation messages.",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "Return ONLY one raw JSON object (no markdown fences and no prose outside JSON) "
+            "with exactly these four keys:",
+            '{"messages": [...], "thought": "...", "tool_call": {...} or null, "response": null or "..."}',
+            "The thought, tool_call and response values must obey the exact 3-key assistant "
+            "contract: response is null when tool_call is an object, response is a non-empty "
+            "string when tool_call is null, and arguments match the tool schema exactly.",
+        ]
     )
+    return "\n".join(lines)
+
+
+def _validate_teacher_messages(
+    messages: Any,
+    scenario: Scenario,
+) -> list[dict[str, str]]:
+    if not isinstance(messages, list):
+        raise ValueError("messages must be a list")
+    if scenario.slice_type == "multi_turn":
+        if len(messages) != 3:
+            raise ValueError("multi_turn messages must contain exactly 3 turns")
+        expected_roles = ["user", "assistant", "tool"]
+    else:
+        if len(messages) != 1:
+            raise ValueError("messages must contain exactly 1 turn for this slice")
+        expected_roles = ["user"]
+
+    clean: list[dict[str, str]] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise ValueError(f"message {index} must be an object")
+        if set(message) != {"role", "content"}:
+            raise ValueError(f"message {index} must have exactly role and content")
+        if message.get("role") != expected_roles[index]:
+            raise ValueError(f"message {index} must have role {expected_roles[index]!r}")
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"message {index} content must be a non-empty string")
+        clean.append({"role": expected_roles[index], "content": content})
+
+    if len(clean) == 3:
+        history = parse_and_validate_assistant_json(clean[1]["content"], scenario.tools)
+        if not isinstance(history["tool_call"], dict):
+            raise ValueError("multi_turn assistant history must call an available tool")
+    return clean
+
+
+def _parse_teacher_scenario_output(
+    raw: str,
+    scenario: Scenario,
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    text = raw.strip()
+    if not text:
+        raise ValueError("teacher output is empty")
+    if "```" in text:
+        raise ValueError("markdown fences are not allowed")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc.msg}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("teacher output must be a JSON object")
+    expected_keys = {"messages", "thought", "tool_call", "response"}
+    if set(parsed) != expected_keys:
+        raise ValueError(
+            f"expected exactly keys {sorted(expected_keys)}, got {sorted(parsed)}"
+        )
+
+    messages = _validate_teacher_messages(parsed["messages"], scenario)
+    assistant = parse_and_validate_assistant_json(
+        json.dumps(
+            {
+                "thought": parsed["thought"],
+                "tool_call": parsed["tool_call"],
+                "response": parsed["response"],
+            },
+            ensure_ascii=False,
+        ),
+        scenario.tools,
+    )
+    return messages, assistant
 
 
 def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
+    global _LAST_TEACHER_PROVIDER_FAILED
+    _LAST_TEACHER_PROVIDER_FAILED = False
     messages = [
         {"role": "system", "content": render_system_prompt(scenario.tools)},
         {"role": "user", "content": _teacher_user_message(scenario)},
     ]
     raw = _teacher_completion(messages, model)
-    if not raw:
+    if raw is None:
+        _LAST_TEACHER_PROVIDER_FAILED = True
         return None
     try:
-        parsed = parse_and_validate_assistant_json(raw, scenario.tools)
+        authored_messages, parsed = _parse_teacher_scenario_output(raw, scenario)
+        if scenario.authored_user_message is not None:
+            fixed_prompt = scenario.authored_user_message
+            if authored_messages[0]["content"].strip() != fixed_prompt.strip():
+                raise ValueError(
+                    "messages[0] must reuse the shared authored user prompt verbatim"
+                )
+            authored_messages = [dict(message) for message in authored_messages]
+            authored_messages[0]["content"] = fixed_prompt
     except ValueError as exc:
         print(f"[SKIP] Invalid teacher output: {exc}")
         return None
@@ -1196,8 +1590,8 @@ def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
         return TrainingRowV2(
             slice_type=scenario.slice_type,
             tools=[tool.model_dump() for tool in scenario.tools],
-            messages=scenario.messages,
-            prompt=scenario.messages[0]["content"],
+            messages=authored_messages,
+            prompt=authored_messages[0]["content"],
             thought=parsed["thought"],
             tool_call=tool_call,
             response=parsed["response"],
@@ -1206,6 +1600,83 @@ def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
     except ValidationError as exc:
         print(f"[SKIP] Teacher row failed validation: {exc}")
         return None
+
+
+def _confusable_alternatives(tool_name: str) -> list[str]:
+    names: set[str] = set()
+    for group in DISTRACTOR_GROUPS:
+        if tool_name in group:
+            names |= {
+                candidate
+                for candidate in group
+                if candidate != tool_name and candidate in TRAIN_TOOL_NAMES
+            }
+    return sorted(names)
+
+
+def _build_contrastive_alternate_scenario(
+    primary: Scenario,
+    rng: random.Random,
+    authored_user_message: str,
+) -> Scenario:
+    assert primary.expected_tool is not None
+    primary_name = primary.expected_tool
+    alternatives = _confusable_alternatives(primary_name)
+    k = rng.randint(4, 7)
+
+    if alternatives and rng.random() < 0.6:
+        alt_name = rng.choice(alternatives)
+        tools = sample_tools(alt_name, "train_eval", rng, k=k)
+        tools = _ensure_tool_absent(tools, primary_name, rng)
+        expected_tool: str | None = alt_name
+    else:
+        sample_target = rng.choice(alternatives) if alternatives else None
+        tools = sample_tools(sample_target, "train_eval", rng, k=k)
+        tools = _ensure_tool_absent(tools, primary_name, rng)
+        expected_tool = None
+
+    return replace(
+        primary,
+        tools=tools,
+        messages=[{"role": "user", "content": authored_user_message}],
+        thought=(
+            "The primary tool is unavailable, so I must use the best remaining option."
+            if expected_tool is not None
+            else "The required tool is not available in this toolset, so I should abstain."
+        ),
+        tool_call=(
+            None
+            if expected_tool is None
+            else {"name": expected_tool, "arguments": {}},
+        ),
+        response=(
+            "I cannot complete that request with the available tools."
+            if expected_tool is None
+            else None
+        ),
+        expected_tool=expected_tool,
+        authored_user_message=authored_user_message,
+    )
+
+
+def _try_teacher_contrastive_pair(
+    scenario: Scenario,
+    model: str,
+    rng: random.Random,
+) -> tuple[TrainingRowV2, TrainingRowV2] | None:
+    primary_row = _try_teacher_row(scenario, model)
+    if primary_row is None:
+        return None
+    authored_user_message = primary_row.messages[0]["content"]
+    alternate_scenario = _build_contrastive_alternate_scenario(
+        scenario,
+        rng,
+        authored_user_message,
+    )
+    alternate_row = _try_teacher_row(alternate_scenario, model)
+    if alternate_row is None:
+        return None
+    return primary_row, alternate_row
 
 
 def _template_row(scenario: Scenario) -> TrainingRowV2:
@@ -1221,29 +1692,56 @@ def _template_row(scenario: Scenario) -> TrainingRowV2:
     )
 
 
-def generate_one(seed_instruction: str) -> dict | None:
-    """Generate one v2 row, rotating slices and teachers.
-
-    The teacher is asked first; a deterministic template fallback guarantees a
-    valid row when the teacher is unavailable or violates the contract.
-    """
-    global _scenario_counter
-    slice_type = next_slice_type()
-    rng = random.Random(f"{seed_instruction}|{slice_type}|{_scenario_counter}")
-    _scenario_counter += 1
-    scenario = build_scenario(slice_type, rng)
-
-    if not TEMPLATE_ONLY:
-        teacher_model = next_teacher_model()
-        row = _try_teacher_row(scenario, teacher_model)
-        if row is not None:
-            return row.model_dump()
-
+def _fallback_row(scenario: Scenario) -> dict | None:
     try:
         return _template_row(scenario).model_dump()
     except ValidationError as exc:
         print(f"[SKIP] Template row failed validation: {exc}")
         return None
+
+
+def generate_one(seed_instruction: str) -> dict | None:
+    """Generate one v2 row, rotating slices and teachers.
+
+    Teachers author fresh user prompts / histories. ``_template_row`` is used
+    strictly as an offline fallback when ``TEMPLATE_ONLY`` is enabled or all
+    API providers fail; invalid teacher output is rejected so the caller can
+    retry.
+    """
+    global _scenario_counter, _pending_contrastive_row, _LAST_TEACHER_PROVIDER_FAILED
+    slice_type = next_slice_type()
+    rng = random.Random(f"{seed_instruction}|{slice_type}|{_scenario_counter}")
+    _scenario_counter += 1
+    scenario = build_scenario(slice_type, rng, seed_instruction=seed_instruction)
+
+    if TEMPLATE_ONLY:
+        _pending_contrastive_row = None
+        return _fallback_row(scenario)
+
+    if slice_type == "contrastive_distractor":
+        if _pending_contrastive_row is not None:
+            pending_row = _pending_contrastive_row
+            _pending_contrastive_row = None
+            return pending_row
+        teacher_model = next_teacher_model()
+        _LAST_TEACHER_PROVIDER_FAILED = False
+        pair = _try_teacher_contrastive_pair(scenario, teacher_model, rng)
+        if pair is not None:
+            primary_row, alternate_row = pair
+            _pending_contrastive_row = alternate_row.model_dump()
+            return primary_row.model_dump()
+        if not _LAST_TEACHER_PROVIDER_FAILED:
+            return None
+        return _fallback_row(scenario)
+
+    teacher_model = next_teacher_model()
+    _LAST_TEACHER_PROVIDER_FAILED = False
+    row = _try_teacher_row(scenario, teacher_model)
+    if row is not None:
+        return row.model_dump()
+    if not _LAST_TEACHER_PROVIDER_FAILED:
+        return None
+    return _fallback_row(scenario)
 
 
 def main(
