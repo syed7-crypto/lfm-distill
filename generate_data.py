@@ -1486,7 +1486,7 @@ def _validate_teacher_messages(
     messages: Any,
     scenario: Scenario,
 ) -> list[dict[str, str]]:
-    if not {"role", "content"}.issubset(message):
+    if not {"role", "content"}:
         raise ValueError("messages must be a list")
     if scenario.slice_type == "multi_turn":
         if len(messages) != 3:
@@ -1501,8 +1501,8 @@ def _validate_teacher_messages(
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             raise ValueError(f"message {index} must be an object")
-        if set(message) != {"role", "content"}:
-            raise ValueError(f"message {index} must have exactly role and content")
+        if not {"role", "content"}.issubset(message):
+            raise ValueError(f"message {index} must include role and content")
         if message.get("role") != expected_roles[index]:
             raise ValueError(f"message {index} must have role {expected_roles[index]!r}")
         content = message.get("content")
