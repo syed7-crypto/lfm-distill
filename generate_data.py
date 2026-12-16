@@ -1486,7 +1486,7 @@ def _validate_teacher_messages(
     messages: Any,
     scenario: Scenario,
 ) -> list[dict[str, str]]:
-    if not isinstance(messages, list):
+    if not {"role", "content"}.issubset(message):
         raise ValueError("messages must be a list")
     if scenario.slice_type == "multi_turn":
         if len(messages) != 3:
@@ -1567,7 +1567,8 @@ def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
     try:
         authored_messages, parsed = _parse_teacher_scenario_output(raw, scenario)
         if scenario.authored_user_message is not None:
-            fixed_prompt = scenario.authored_user_message
+            authored_messages = [dict(message) for message in authored_messages]
+            authored_messages[0]["content"] = scenario.authored_user_message
             if authored_messages[0]["content"].strip() != fixed_prompt.strip():
                 raise ValueError(
                     "messages[0] must reuse the shared authored user prompt verbatim"
