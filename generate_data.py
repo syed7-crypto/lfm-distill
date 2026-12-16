@@ -1569,12 +1569,6 @@ def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
         if scenario.authored_user_message is not None:
             authored_messages = [dict(message) for message in authored_messages]
             authored_messages[0]["content"] = scenario.authored_user_message
-            if authored_messages[0]["content"].strip() != fixed_prompt.strip():
-                raise ValueError(
-                    "messages[0] must reuse the shared authored user prompt verbatim"
-                )
-            authored_messages = [dict(message) for message in authored_messages]
-            authored_messages[0]["content"] = fixed_prompt
     except ValueError as exc:
         print(f"[SKIP] Invalid teacher output: {exc}")
         return None
