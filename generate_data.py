@@ -2139,7 +2139,7 @@ def run_web_service() -> None:
         update_generation_status("restoring", recovery_ready=False)
         try:
             recovery_state = restore_remote_checkpoint()
-            main(target_valid_rows=1000, recovery_state=recovery_state)
+            main(target_valid_rows=1500, recovery_state=recovery_state)
         except Exception as exc:
             print(f"[ERROR] Dataset generation stopped: {exc}", flush=True)
             update_generation_status("failed", error=str(exc))
