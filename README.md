@@ -1,9 +1,75 @@
 # LFM Distill
 
-Generate validated training rows with OpenRouter and optionally fall back to
-FreeLLMAPI.
+End-to-end synthetic dataset generation and LoRA knowledge distillation pipeline
+for fine-tuning [`LiquidAI/LFM2.5-1.2B-Instruct`](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct)
+into a fast local CPU coding and tool-calling agent.
 
-## Run locally
+The distilled model outputs strict JSON with two keys—`"thought"` (brief
+reasoning) and `"tool_call"` (`"name"` and `"arguments"`)—across four coding
+agent tools: `read_file`, `search_code`, `edit_file`, and `run_tests`.
+
+## v1 Benchmark Results (`n = 100` Unseen Eval Rows)
+
+Evaluated locally on CPU via `llama-server` (`Q4_K_M` GGUF, `-t 4 -tb 8 -c 2048 -fa on`,
+`temperature=0.1`, `top_k=50`, `repeat_penalty=1.05`) on a stratified 100-row
+held-out split (`eval.jsonl`):
+
+| Metric | Base `LFM2.5-1.2B` | Distilled v1 | Delta |
+| :--- | :---: | :---: | :---: |
+| **Valid JSON** | 42.0% | 100.0% | **+58.0%** |
+| **Valid Schema** | 35.0% | 100.0% | **+65.0%** |
+| **Tool Accuracy** | 10.0% | 59.0% | **+49.0%** |
+| **Arg Keys Match** | 2.0% | 59.0% | **+57.0%** |
+| **Avg Latency** | 2.47 s | 2.91 s | +0.44 s |
+| **Speed (gen t/s)** | 30.2 t/s | 29.2 t/s | -1.0 t/s |
+
+### Per-Tool Accuracy
+
+| Tool | Eval Rows | Base `LFM2.5-1.2B` | Distilled v1 | Delta |
+| :--- | :---: | :---: | :---: | :---: |
+| `read_file` | 44 | 2.3% | 63.6% | **+61.3%** |
+| `search_code` | 30 | 20.0% | 60.0% | **+40.0%** |
+| `edit_file` | 16 | 0.0% | 56.2% | **+56.2%** |
+| `run_tests` | 10 | 30.0% | 40.0% | **+10.0%** |
+
+## Dataset & v1 Training Summary
+
+- **Dataset (`1,000` rows):** Generated with schema validation (`TrainingRow`)
+  and normalized prompt deduplication (`read_file`: 441, `search_code`: 295,
+  `edit_file`: 162, `run_tests`: 102).
+- **Stratified Split (`prepare_dataset.py`):**
+  - `train.jsonl`: `900` ChatML rows (`read_file`: 397, `search_code`: 265,
+    `edit_file`: 146, `run_tests`: 92).
+  - `eval.jsonl`: `100` unseen rows (`read_file`: 44, `search_code`: 30,
+    `edit_file`: 16, `run_tests`: 10).
+- **LoRA Fine-Tuning & Export:** 16-bit LoRA via Unsloth (`r=16`,
+  `lora_alpha=16`, `q_proj/k_proj/v_proj/out_proj/in_proj/w1/w2/w3`,
+  `max_seq_length=1024`, 3 epochs, cosine LR `2e-4`, effective batch size 16)
+  on a T4 GPU, merged and quantized to `Q4_K_M` GGUF (~731 MB).
+
+## Prepare, Benchmark & Run Locally
+
+1. **Create the stratified 900/100 train/eval split** from `dataset.jsonl`:
+
+   ```sh
+   python prepare_dataset.py
+   ```
+
+2. **Start `llama-server`** with either the base model or your fine-tuned
+   `Q4_K_M` GGUF:
+
+   ```sh
+   llama-server -m models/lfm-distill-v1-q4_k_m.gguf -t 4 -tb 8 -c 2048 -fa on --port 8080
+   ```
+
+3. **Score and compare models** on `eval.jsonl`:
+
+   ```sh
+   python benchmark.py --tag "Distilled v1" --out bench_v1.json
+   python benchmark.py --compare bench_base.json bench_v1.json
+   ```
+
+## Run Dataset Generator Locally
 
 Install dependencies with `pip install -r requirements.txt`, then set
 `OPENROUTER_API_KEY` in `.env` and run `python generate_data.py`. To enable the
@@ -12,6 +78,12 @@ FreeLLMAPI fallback, also set `FREELLMAPI_KEY` and `FREELLMAPI_BASE_URL`.
 
 The script appends rows to `dataset.jsonl` by default. Set `DATASET_PATH` to use
 a different output file.
+
+Run the Python test suite with:
+
+```sh
+python -m pytest
+```
 
 ## Deploy on Render
 
