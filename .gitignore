@@ -5,3 +5,4 @@ __pycache__/
 *.gguf
 .wrangler/
 logs.json
+bench_*.json
