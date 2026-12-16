@@ -1,31 +1,52 @@
+"""Generate v2 distillation data with dynamic tool schemas and multi-turn trajectories.
+
+v1 rows (``TrainingRow``) remain supported so Cloudflare Worker checkpoint
+recovery and the existing tests keep working unchanged. New rows use
+``TrainingRowV2`` and are written to ``dataset_v2.jsonl`` by default.
+"""
+
+from __future__ import annotations
+
 import hmac
 import json
 import os
+import random
 import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Literal, Union
+from typing import Any, Literal, Union
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from prompt_format import parse_and_validate_assistant_json, render_system_prompt
+from tools_catalog import (
+    TRAIN_TOOL_NAMES,
+    ToolSpec,
+    get_tool,
+    sample_tools,
+    validate_tool_arguments,
+    validate_tool_specs,
+)
 
 load_dotenv()
 
 PRIMARY_PROVIDER = os.getenv("LLM_PROVIDER", "openrouter").strip().casefold()
-PROVIDER_SETTINGS = {
+PROVIDER_SETTINGS: dict[str, dict[str, Any]] = {
     "openrouter": {
         "api_key": os.getenv("OPENROUTER_API_KEY"),
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "nvidia/nemotron-3.5-lightning:free",
+        "model": os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3.5-lightning:free"),
         "extra_body": {"provider": {"enforce_distillable_text": True}},
     },
     "freellmapi": {
@@ -36,30 +57,42 @@ PROVIDER_SETTINGS = {
 }
 if PRIMARY_PROVIDER not in PROVIDER_SETTINGS:
     raise ValueError("LLM_PROVIDER must be either 'openrouter' or 'freellmapi'")
-if not PROVIDER_SETTINGS[PRIMARY_PROVIDER]["api_key"]:
-    key_name = "OPENROUTER_API_KEY" if PRIMARY_PROVIDER == "openrouter" else "FREELLMAPI_KEY"
-    raise RuntimeError(f"Missing {key_name}; set it in the environment or .env file")
 
 PROVIDER_ORDER = [PRIMARY_PROVIDER]
 FALLBACK_PROVIDER = "freellmapi" if PRIMARY_PROVIDER == "openrouter" else "openrouter"
 if PROVIDER_SETTINGS[FALLBACK_PROVIDER]["api_key"]:
     PROVIDER_ORDER.append(FALLBACK_PROVIDER)
 
-CLIENTS = {
-    provider: OpenAI(
-        api_key=settings["api_key"],
-        base_url=settings["base_url"],
-        max_retries=0,
-        timeout=60.0,
+CLIENTS: dict[str, OpenAI] = {}
+
+
+def _teacher_models() -> list[str]:
+    """Parse the multi-teacher rotation list.
+
+    ``OPENROUTER_MODELS`` is a comma-separated list of model IDs. When absent,
+    fall back to ``OPENROUTER_MODEL`` and then ``FREELLMAPI_MODEL``.
+    """
+    configured = os.getenv("OPENROUTER_MODELS", "").strip()
+    if configured:
+        models = [item.strip() for item in configured.split(",") if item.strip()]
+        if models:
+            return models
+    single = (
+        os.getenv("OPENROUTER_MODEL", "").strip()
+        or os.getenv("FREELLMAPI_MODEL", "").strip()
     )
-    for provider, settings in PROVIDER_SETTINGS.items()
-    if settings["api_key"]
-}
+    if single:
+        return [single]
+    return [PROVIDER_SETTINGS[PRIMARY_PROVIDER]["model"]]
+
+
+TEACHER_MODELS = _teacher_models()
+TEMPLATE_ONLY = os.getenv("LFM_TEMPLATE_ONLY", "").strip().casefold() in {"1", "true", "yes"}
 
 RETRY_BASE_SECONDS = 5
 MAX_RETRY_SECONDS = 300
 MAX_PRIMARY_RETRIES = 3
-OUTPUT_FILE = Path(os.getenv("DATASET_PATH", "dataset.jsonl").strip() or "dataset.jsonl")
+OUTPUT_FILE = Path(os.getenv("DATASET_PATH", "dataset_v2.jsonl").strip() or "dataset_v2.jsonl")
 BACKUP_WORKER_URL = os.getenv("CLOUDFLARE_WORKER_URL", "").strip().rstrip("/")
 BACKUP_TOKEN = os.getenv("CLOUDFLARE_BACKUP_TOKEN", "")
 if bool(BACKUP_WORKER_URL) != bool(BACKUP_TOKEN):
@@ -95,6 +128,11 @@ GENERATION_STATUS = {
     "revision": 0,
 }
 GENERATION_STATUS_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# v1 models (kept for checkpoint recovery compatibility)
+# ---------------------------------------------------------------------------
 
 
 class ReadFileArgs(BaseModel):
@@ -145,6 +183,115 @@ class TrainingRow(BaseModel):
     tool_call: ToolCall
 
 
+SLICE_TYPES = ("dynamic_schema", "contrastive_distractor", "multi_turn", "abstention")
+SliceType = Literal["dynamic_schema", "contrastive_distractor", "multi_turn", "abstention"]
+
+
+class TrainingRowV2(BaseModel):
+    """A validated v2 training row with dynamic tools and optional abstention."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: Literal[2] = 2
+    slice_type: SliceType
+    tools: list[dict[str, Any]] = Field(min_length=4, max_length=7)
+    messages: list[dict[str, Any]] = Field(min_length=1, max_length=3)
+    prompt: str = Field(min_length=5)
+    thought: str = Field(min_length=5)
+    tool_call: dict[str, Any] | None = None
+    response: str | None = None
+    teacher_model: str = "unknown"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _serialize_tool_specs(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("tools"), list):
+            serialized = []
+            for tool in data["tools"]:
+                if isinstance(tool, ToolSpec):
+                    serialized.append(tool.model_dump())
+                else:
+                    serialized.append(tool)
+            data = {**data, "tools": serialized}
+        return data
+
+    @model_validator(mode="after")
+    def _validate_row(self) -> "TrainingRowV2":
+        specs: list[ToolSpec] = []
+        for tool in self.tools:
+            try:
+                specs.append(ToolSpec.model_validate(tool))
+            except ValidationError as exc:
+                raise ValueError(f"invalid tool definition: {exc}") from exc
+        ok, message = validate_tool_specs(specs)
+        if not ok:
+            raise ValueError(message)
+        for spec in specs:
+            if spec.split != "train_eval":
+                raise ValueError(
+                    f"training rows may only use train_eval tools, got {spec.name!r}"
+                )
+
+        if len(self.messages) not in {1, 3}:
+            raise ValueError("messages must contain 1 or 3 turns")
+        expected_roles = ["user"] if len(self.messages) == 1 else ["user", "assistant", "tool"]
+        for index, message in enumerate(self.messages):
+            if not isinstance(message, dict):
+                raise ValueError(f"message {index} must be an object")
+            if message.get("role") != expected_roles[index]:
+                raise ValueError(
+                    f"message {index} must have role {expected_roles[index]!r}"
+                )
+            if not isinstance(message.get("content"), str):
+                raise ValueError(f"message {index} content must be a string")
+
+        if self.prompt.strip() != self.messages[0]["content"].strip():
+            raise ValueError("prompt must match the first user message content")
+
+        if self.tool_call is None:
+            if not isinstance(self.response, str) or not self.response.strip():
+                raise ValueError(
+                    "response must be a non-empty string when tool_call is null"
+                )
+        else:
+            if self.response is not None:
+                raise ValueError("response must be null when tool_call is present")
+            if not isinstance(self.tool_call, dict) or set(self.tool_call) != {
+                "name",
+                "arguments",
+            }:
+                raise ValueError('tool_call must have exactly "name" and "arguments"')
+            name = self.tool_call["name"]
+            spec_by_name = {spec.name: spec for spec in specs}
+            if name not in spec_by_name:
+                raise ValueError(f"tool_call name {name!r} is not present in row.tools")
+            arguments = self.tool_call["arguments"]
+            args_ok, args_message = validate_tool_arguments(spec_by_name[name], arguments)
+            if not args_ok:
+                raise ValueError(f"invalid arguments for {name}: {args_message}")
+
+            if name == "edit_file":
+                old_text = arguments.get("old_text") if isinstance(arguments, dict) else None
+                if not isinstance(old_text, str) or not old_text.strip():
+                    raise ValueError("edit_file requires a non-empty old_text snippet")
+                conversation = "\n".join(
+                    str(message.get("content", "")) for message in self.messages
+                )
+                if old_text not in conversation:
+                    raise ValueError(
+                        "edit_file old_text must already be visible in the conversation"
+                    )
+
+        return self
+
+
+def validate_dataset_row(payload: Any) -> TrainingRow | TrainingRowV2:
+    """Validate either a v1 or a v2 dataset row."""
+    if isinstance(payload, dict) and payload.get("schema_version") == 2:
+        return TrainingRowV2.model_validate(payload)
+    return TrainingRow.model_validate(payload)
+
+
 class RecoveryCheckpoint(BaseModel):
     schema_version: Literal[1] = 1
     batch_id: str = Field(min_length=1)
@@ -180,68 +327,519 @@ Keep "thought" brief (1-3 sentences) and make the scenario realistic for Python 
 """
 
 SAMPLE_SEEDS = [
-    # Edge cases and unexpected input
     "Create a Python bug-fix task where a function crashes on an empty list. The assistant must inspect the implementation before fixing it.",
     "Create a task where a JSON configuration is missing an expected key and a Python script raises a KeyError.",
-    "Create a task where a function receives None instead of a valid string and fails with a TypeError.",
-    "Create a task involving an empty or malformed YAML configuration that causes a Python application to fail during startup.",
-
-    # Tracebacks and test failures
-    "Create a task where a Python script crashes with FileNotFoundError. The assistant must inspect the file-handling logic before making a targeted fix.",
     "Create a task where pytest reports an assertion failure. The assistant must run the relevant test, inspect the failure and fix the underlying issue.",
-    "Create a task where a CLI application exits with a non-zero status because an invalid argument is not handled correctly.",
-    "Create a task where an off-by-one error causes a Python function to return an incorrect slice of a list.",
-
-    # Codebase exploration
     "Create a task where a developer needs to find where a helper function is defined before modifying its behaviour.",
-    "Create a task where a Python module references a missing import. The assistant must search the codebase to determine whether the symbol exists elsewhere.",
-    "Create a task where a developer needs to understand how a YAML configuration file is loaded and validated before changing its schema.",
-
-    # Targeted modifications
     "Create a task where a CLI tool has an incorrect default argument. The assistant must inspect the argument parser and make a minimal edit.",
-    "Create a task where an error message is misleading. The assistant must locate the message, understand its context and update it without changing unrelated behaviour.",
-    "Create a task where a Python function handles environment variables incorrectly when a variable is empty or missing.",
-    "Create a task where an API response is converted into JSON but fails when an optional field is absent. The assistant must fix the handling and add a regression test.",
-
-    # Verification and regression prevention
-    "Create a task where an existing bug has no regression test. The assistant must reproduce the issue, fix it and add a focused pytest test.",
-
-    #Git and repository operations
     "Create a task where the assistant must inspect git status and recent commits before modifying a file.",
-    "Create a task where a developer accidentally modified unrelated files. The assistant must identify the intended changes without discarding unrelated work.",
-    "Create a task where a Python bug fix must be implemented on an existing feature branch and verified using git diff.",
     "Create a task where a merge conflict affects a Python function. The assistant must inspect both versions before resolving it.",
-
-    #Python project structure and dependencies
-    "Create a task where a Python application fails because a module import path is incorrect. The assistant must inspect the project structure.",
     "Create a task where a dependency is missing from requirements.txt or pyproject.toml and the application cannot start.",
-    "Create a task where two modules import each other and cause a circular import error. The assistant must investigate the dependency structure.",
-    "Create a task where a function works when executed directly but fails when imported from another module.",
-
-    #HTTP, APIs and external services
-    "Create a task where an API request fails with an HTTP error status. The assistant must inspect the request and response handling.",
-    "Create a task where an API client does not correctly handle connection timeouts and needs a targeted fix.",
     "Create a task where an API response contains unexpected JSON data and the assistant must add appropriate validation.",
-    "Create a task where an API client needs retry handling for temporary server errors without retrying permanent client errors.",
-
-    #Advanced testing
     "Create a task where a test passes individually but fails when the complete pytest suite runs because of shared state.",
-    "Create a task where a Python function depends on an external service and the assistant must use mocking to write an isolated unit test.",
-    "Create a task where a pytest fixture is incorrectly scoped and causes tests to interfere with each other.",
-    "Create a task where an existing test passes despite an underlying bug. The assistant must investigate and improve the test.",
-
-    #Filesystem and subprocess operations
-    "Create a task where a Python script incorrectly handles relative and absolute file paths.",
     "Create a task where a subprocess command fails and the assistant must inspect its arguments, return code and stderr.",
-    "Create a task where a file-writing operation can accidentally overwrite existing data. The assistant must inspect the behaviour and implement a safer solution.",
-
-    #Tool-use decisions and recovery
     "Create a task where the assistant can answer a Python question directly without using any tools. Demonstrate why unnecessary tool calls should be avoided.",
-    "Create a task where the first file search returns no results. The assistant must try a more appropriate search strategy.",
-    "Create a task where a test command fails because the required dependency is unavailable. The assistant must identify the environmental issue instead of claiming the code is broken.",
-    "Create a task where the assistant must inspect multiple files before deciding which file needs modification.",
     "Create a task where the requested change could affect unrelated functionality. The assistant must inspect dependencies and tests before editing.",
 ]
+
+# ---------------------------------------------------------------------------
+# Deterministic v2 scenarios
+# ---------------------------------------------------------------------------
+
+EDIT_SNIPPET = (
+    "The file src/app.py currently contains:\n"
+    "```python\n"
+    "def add(a, b):\n"
+    "    return a - b\n"
+    "```"
+)
+
+
+@dataclass(frozen=True)
+class ToolTemplate:
+    prompt: str
+    arguments: dict[str, Any]
+    thought: str
+
+
+TOOL_TEMPLATES: dict[str, ToolTemplate] = {
+    "read_file": ToolTemplate(
+        prompt="Inspect src/app.py and explain what the create_app factory does.",
+        arguments={"path": "src/app.py"},
+        thought="The answer depends on an existing file, so I need its contents before responding.",
+    ),
+    "write_file": ToolTemplate(
+        prompt="Create a new module src/utils/retry.py containing an exponential backoff helper with jitter.",
+        arguments={
+            "path": "src/utils/retry.py",
+            "content": (
+                "import random\nimport time\n\n\n"
+                "def backoff(attempt: int, base: float = 0.2, cap: float = 5.0) -> float:\n"
+                "    delay = min(cap, base * (2 ** attempt))\n"
+                "    return delay * (0.5 + random.random() / 2)\n"
+            ),
+            "create_dirs": True,
+        },
+        thought="The requested module does not exist yet, so writing a new file is appropriate.",
+    ),
+    "edit_file": ToolTemplate(
+        prompt=f"{EDIT_SNIPPET}\nFix add() so it returns the sum of a and b.",
+        arguments={
+            "path": "src/app.py",
+            "old_text": "return a - b",
+            "new_text": "return a + b",
+        },
+        thought="The exact snippet is visible in the conversation, so a targeted edit is safe.",
+    ),
+    "delete_file": ToolTemplate(
+        prompt="Remove the obsolete module src/legacy_parser.py; it is no longer imported anywhere.",
+        arguments={"path": "src/legacy_parser.py"},
+        thought="The user explicitly named the obsolete file to delete.",
+    ),
+    "list_directory": ToolTemplate(
+        prompt="List the files under src/ so I can see the module layout.",
+        arguments={"path": "src", "recursive": False},
+        thought="Listing the directory reveals the project layout without reading every file.",
+    ),
+    "stat_file": ToolTemplate(
+        prompt="Tell me the size and modification time of models/lfm-distill-v1-q4_k_m.gguf.",
+        arguments={"path": "models/lfm-distill-v1-q4_k_m.gguf"},
+        thought="Metadata is enough to answer the question, so stat_file is the cheapest option.",
+    ),
+    "search_code": ToolTemplate(
+        prompt="Find where the parse_config function is used across the codebase.",
+        arguments={"query": "parse_config", "folder": "src", "mode": "literal"},
+        thought="A code search locates every call site before I decide what to change.",
+    ),
+    "find_files": ToolTemplate(
+        prompt="Find all pytest files under tests/.",
+        arguments={"pattern": "test_*.py", "folder": "tests"},
+        thought="A glob search is the right way to enumerate test files by name.",
+    ),
+    "get_symbol_definition": ToolTemplate(
+        prompt="Show the definition of the SymbolResolver class in this Python codebase.",
+        arguments={"symbol": "SymbolResolver", "language": "python"},
+        thought="A symbol lookup jumps directly to the class definition instead of scanning files.",
+    ),
+    "git_status": ToolTemplate(
+        prompt="Check which files have uncommitted changes before I start editing.",
+        arguments={"short": True},
+        thought="Checking the working tree first prevents mixing unrelated changes.",
+    ),
+    "git_diff": ToolTemplate(
+        prompt="Show the unstaged diff for src/app.py so I can review the current edits.",
+        arguments={"path": "src/app.py", "staged": False},
+        thought="The user wants to review existing changes, so a diff of the working tree is appropriate.",
+    ),
+    "git_log": ToolTemplate(
+        prompt="Show the last 5 commits that touched src/app.py.",
+        arguments={"limit": 5, "path": "src/app.py"},
+        thought="Commit history for the file provides context about recent changes.",
+    ),
+    "git_checkout_branch": ToolTemplate(
+        prompt="Create and switch to a branch named fix/empty-list-crash.",
+        arguments={"branch": "fix/empty-list-crash", "create": True},
+        thought="The user asked for a new working branch before making the fix.",
+    ),
+    "run_tests": ToolTemplate(
+        prompt="Run the focused pytest suite for tests/test_app.py.",
+        arguments={"command": "pytest -q tests/test_app.py", "timeout_seconds": 300},
+        thought="Running the focused tests verifies the current behaviour before editing.",
+    ),
+    "run_command": ToolTemplate(
+        prompt="Show which Python interpreter and version the project virtualenv uses.",
+        arguments={"command": "python --version", "cwd": "."},
+        thought="A short shell command answers the environment question directly.",
+    ),
+    "check_linter": ToolTemplate(
+        prompt="Run the linter on src/ and report violations without auto-fixing anything.",
+        arguments={"target": "src", "fix": False},
+        thought="Linting the package surfaces style and correctness issues before a commit.",
+    ),
+    "query_sqlite": ToolTemplate(
+        prompt="Count the rows in the users table of data/app.db.",
+        arguments={"database": "data/app.db", "sql": "SELECT COUNT(*) AS n FROM users", "max_rows": 10},
+        thought="The user asked for a database count, so a read-only SQL query is the direct approach.",
+    ),
+    "validate_json_schema": ToolTemplate(
+        prompt="Validate config/app.json against schemas/app.schema.json.",
+        arguments={"document_path": "config/app.json", "schema_path": "schemas/app.schema.json"},
+        thought="Schema validation checks the config against its declared contract.",
+    ),
+    "parse_env_file": ToolTemplate(
+        prompt="Read .env.example and list the variable names while masking secret values.",
+        arguments={"path": ".env.example", "mask_secrets": True},
+        thought="Parsing the env file lists configuration keys without leaking secrets.",
+    ),
+    "inspect_logs": ToolTemplate(
+        prompt="Show the last 50 error lines from logs/app.log.",
+        arguments={"path": "logs/app.log", "level": "error", "tail": 50},
+        thought="Filtering the log tail to errors focuses the investigation on the failure.",
+    ),
+}
+
+CONTRASTIVE_CASES: list[tuple[str, str]] = [
+    ("edit_file", f"{EDIT_SNIPPET}\nChange the subtraction in add() to addition."),
+    ("write_file", "Create src/utils/retry.py from scratch with an exponential backoff helper."),
+    ("delete_file", "Delete src/legacy_parser.py because it is unused."),
+    ("read_file", "Show me src/app.py so I can review the create_app factory."),
+    ("search_code", "Find every call site of parse_config in src/."),
+    ("run_tests", "Run pytest for tests/test_app.py and report the result."),
+    ("check_linter", "Lint the src/ package and list violations without fixing them."),
+    ("git_diff", "Show the unstaged changes in src/app.py."),
+    ("git_status", "List the files with uncommitted changes."),
+    ("git_log", "Show the last 5 commits touching src/app.py."),
+]
+
+
+def _assistant_content(thought: str, tool_call: dict[str, Any] | None, response: str | None) -> str:
+    return json.dumps(
+        {"thought": thought, "tool_call": tool_call, "response": response},
+        ensure_ascii=False,
+    )
+
+
+@dataclass(frozen=True)
+class MultiTurnCase:
+    messages: tuple[dict[str, str], ...]
+    expected_tool: str | None
+    arguments: dict[str, Any] | None
+    thought: str
+    response: str | None
+
+
+MULTI_TURN_CASES: list[MultiTurnCase] = [
+    MultiTurnCase(
+        messages=(
+            {
+                "role": "user",
+                "content": "Where is parse_config defined, and what does it do? Check src/config.",
+            },
+            {
+                "role": "assistant",
+                "content": _assistant_content(
+                    "I need to locate the definition before explaining it.",
+                    {
+                        "name": "search_code",
+                        "arguments": {
+                            "query": "def parse_config",
+                            "folder": "src/config",
+                            "mode": "literal",
+                        },
+                    },
+                    None,
+                ),
+            },
+            {
+                "role": "tool",
+                "content": "src/config/loader.py:42: def parse_config(path: str) -> dict:",
+            },
+        ),
+        expected_tool="read_file",
+        arguments={"path": "src/config/loader.py"},
+        thought="The search found the definition in src/config/loader.py, so I should read that file next.",
+        response=None,
+    ),
+    MultiTurnCase(
+        messages=(
+            {
+                "role": "user",
+                "content": f"{EDIT_SNIPPET}\nFix add() so it returns the sum.",
+            },
+            {
+                "role": "assistant",
+                "content": _assistant_content(
+                    "The snippet is visible, so I can apply a targeted edit.",
+                    {
+                        "name": "edit_file",
+                        "arguments": {
+                            "path": "src/app.py",
+                            "old_text": "return a - b",
+                            "new_text": "return a + b",
+                        },
+                    },
+                    None,
+                ),
+            },
+            {
+                "role": "tool",
+                "content": "Applied edit to src/app.py: replaced 'return a - b' with 'return a + b'.",
+            },
+        ),
+        expected_tool="run_tests",
+        arguments={"command": "pytest -q tests/test_app.py", "timeout_seconds": 300},
+        thought="The edit landed, so the next step is to verify it with the focused test suite.",
+        response=None,
+    ),
+    MultiTurnCase(
+        messages=(
+            {
+                "role": "user",
+                "content": "Run the test suite and tell me whether everything passes.",
+            },
+            {
+                "role": "assistant",
+                "content": _assistant_content(
+                    "The user asked for a test run, so I will execute pytest.",
+                    {
+                        "name": "run_tests",
+                        "arguments": {"command": "pytest -q", "timeout_seconds": 600},
+                    },
+                    None,
+                ),
+            },
+            {
+                "role": "tool",
+                "content": ".................... 42 passed in 3.14s",
+            },
+        ),
+        expected_tool=None,
+        arguments=None,
+        thought="The tests passed, so no further tool call is needed; I can summarize the result.",
+        response="All 42 tests passed in 3.14s, so no further changes are needed.",
+    ),
+]
+
+
+@dataclass(frozen=True)
+class AbstentionCase:
+    prompt: str
+    response: str
+    thought: str
+    needed_tool: str | None = None
+
+
+ABSTENTION_CASES: list[AbstentionCase] = [
+    AbstentionCase(
+        prompt="Explain the difference between a Python list and a tuple.",
+        response=(
+            "Lists are mutable and use square brackets, while tuples are immutable and use "
+            "parentheses. Tuples are hashable when their elements are, so they can be dict keys."
+        ),
+        thought="This is a general Python question that no repository tool can answer, so I should reply directly.",
+    ),
+    AbstentionCase(
+        prompt="Why does a Python process sometimes use more memory than expected?",
+        response=(
+            "Common causes are retained references (caches, globals, closures), fragmentation, "
+            "and buffering. Profile with tracemalloc or memory_profiler to find the growth source."
+        ),
+        thought="This is a conceptual debugging question, so a direct explanation is better than a tool call.",
+    ),
+    AbstentionCase(
+        prompt="Deploy the service to our production Kubernetes cluster and roll back if the pods crash.",
+        response=(
+            "I do not have a deployment or Kubernetes tool available here, so I cannot deploy or "
+            "roll back. Please run the release through your deployment pipeline."
+        ),
+        thought="No available tool can deploy to Kubernetes, so I must abstain and explain the limitation.",
+    ),
+    AbstentionCase(
+        prompt="Send a Slack message to #eng when the build finishes.",
+        response=(
+            "There is no Slack or messaging tool in my available toolset, so I cannot send that "
+            "message. You could trigger it from CI once the build completes."
+        ),
+        thought="The required messaging tool is unavailable, so the correct action is to abstain.",
+    ),
+    AbstentionCase(
+        prompt="Clean up the repository and delete whatever looks unused.",
+        response=(
+            "That request is ambiguous and destructive. Please name the files or directories you "
+            "want removed, or ask me to inspect usage first before deleting anything."
+        ),
+        thought="The destructive request does not identify targets, so I should ask for clarification instead of deleting files.",
+        needed_tool="delete_file",
+    ),
+    AbstentionCase(
+        prompt="Query the production Postgres database and tell me how many active users there are.",
+        response=(
+            "I only have a local SQLite query tool and no Postgres connection configured, so I "
+            "cannot query production. Please provide an export or a read-only local replica."
+        ),
+        thought="The requested Postgres access is not available, so I should not guess or use the wrong database tool.",
+        needed_tool="query_sqlite",
+    ),
+    AbstentionCase(
+        prompt="What is the difference between TCP and UDP?",
+        response=(
+            "TCP is connection-oriented and reliable with ordered delivery, while UDP is "
+            "connectionless and does not guarantee delivery or ordering. UDP has lower overhead."
+        ),
+        thought="This is general networking knowledge, so no repository tool is needed.",
+    ),
+    AbstentionCase(
+        prompt="Rename the column 'users.name' to 'users.full_name' directly in the production database.",
+        response=(
+            "I cannot modify a production database with the available tools, and this migration "
+            "needs review. Please prepare a migration script and run it through your change process."
+        ),
+        thought="No available tool can safely alter production schema, so I must decline and explain.",
+        needed_tool="query_sqlite",
+    ),
+]
+
+
+@dataclass(frozen=True)
+class Scenario:
+    slice_type: SliceType
+    tools: list[ToolSpec]
+    messages: list[dict[str, str]]
+    thought: str
+    tool_call: dict[str, Any] | None
+    response: str | None
+    expected_tool: str | None
+
+
+SLICE_ROTATION: list[SliceType] = (
+    ["dynamic_schema"] * 9
+    + ["contrastive_distractor"] * 5
+    + ["multi_turn"] * 3
+    + ["abstention"] * 3
+)
+_slice_cursor = 0
+_scenario_counter = 0
+_teacher_cursor = 0
+
+
+def set_generation_position(rows_saved: int) -> None:
+    """Align the slice rotation with already-saved rows when resuming."""
+    global _slice_cursor, _scenario_counter
+    _slice_cursor = rows_saved % len(SLICE_ROTATION)
+    _scenario_counter = rows_saved
+
+
+def next_slice_type() -> SliceType:
+    global _slice_cursor
+    slice_type = SLICE_ROTATION[_slice_cursor % len(SLICE_ROTATION)]
+    _slice_cursor += 1
+    return slice_type
+
+
+def next_teacher_model() -> str:
+    global _teacher_cursor
+    model = TEACHER_MODELS[_teacher_cursor % len(TEACHER_MODELS)]
+    _teacher_cursor += 1
+    return model
+
+
+def _ensure_tools_present(
+    tools: list[ToolSpec],
+    required: list[str],
+    rng: random.Random,
+) -> list[ToolSpec]:
+    """Ensure tools referenced by prior conversation turns exist in the toolset."""
+    result = list(tools)
+    required_unique = list(dict.fromkeys(name for name in required if name))
+    for name in required_unique:
+        if any(tool.name == name for tool in result):
+            continue
+        if len(result) < 7:
+            result.append(get_tool(name))
+            continue
+        protected = set(required_unique)
+        for index in range(len(result) - 1, -1, -1):
+            if result[index].name not in protected:
+                result[index] = get_tool(name)
+                break
+        else:
+            # All tools are protected; swap in the missing one anyway.
+            result[-1] = get_tool(name)
+    return result
+
+
+def _history_tool_names(messages: list[dict[str, str]]) -> list[str]:
+    names: list[str] = []
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        try:
+            content = json.loads(message.get("content", ""))
+        except json.JSONDecodeError:
+            continue
+        tool_call = content.get("tool_call") if isinstance(content, dict) else None
+        if isinstance(tool_call, dict) and isinstance(tool_call.get("name"), str):
+            names.append(tool_call["name"])
+    return names
+
+
+def _ensure_tool_absent(tools: list[ToolSpec], name: str | None, rng: random.Random) -> list[ToolSpec]:
+    if name is None or all(tool.name != name for tool in tools):
+        return tools
+    used = {tool.name for tool in tools}
+    replacements = [
+        candidate
+        for candidate in TRAIN_TOOL_NAMES
+        if candidate not in used and candidate != name
+    ]
+    if not replacements:
+        return [tool for tool in tools if tool.name != name]
+    replacement = get_tool(sorted(replacements)[rng.randrange(len(replacements))])
+    return [replacement if tool.name == name else tool for tool in tools]
+
+
+def build_scenario(slice_type: SliceType, rng: random.Random) -> Scenario:
+    """Build a deterministic scenario for one of the four v2 slices."""
+    k = rng.randint(4, 7)
+
+    if slice_type == "dynamic_schema":
+        name = rng.choice(TRAIN_TOOL_NAMES)
+        template = TOOL_TEMPLATES[name]
+        tools = sample_tools(name, "train_eval", rng, k=k)
+        return Scenario(
+            slice_type=slice_type,
+            tools=tools,
+            messages=[{"role": "user", "content": template.prompt}],
+            thought=template.thought,
+            tool_call={"name": name, "arguments": dict(template.arguments)},
+            response=None,
+            expected_tool=name,
+        )
+
+    if slice_type == "contrastive_distractor":
+        name, prompt = rng.choice(CONTRASTIVE_CASES)
+        template = TOOL_TEMPLATES[name]
+        tools = sample_tools(name, "train_eval", rng, k=k)
+        return Scenario(
+            slice_type=slice_type,
+            tools=tools,
+            messages=[{"role": "user", "content": prompt}],
+            thought=template.thought,
+            tool_call={"name": name, "arguments": dict(template.arguments)},
+            response=None,
+            expected_tool=name,
+        )
+
+    if slice_type == "multi_turn":
+        case = rng.choice(MULTI_TURN_CASES)
+        tools = sample_tools(case.expected_tool, "train_eval", rng, k=k)
+        tools = _ensure_tools_present(tools, _history_tool_names(list(case.messages)), rng)
+        return Scenario(
+            slice_type=slice_type,
+            tools=tools,
+            messages=[dict(message) for message in case.messages],
+            thought=case.thought,
+            tool_call=(
+                None
+                if case.expected_tool is None
+                else {"name": case.expected_tool, "arguments": dict(case.arguments or {})}
+            ),
+            response=case.response,
+            expected_tool=case.expected_tool,
+        )
+
+    case = rng.choice(ABSTENTION_CASES)
+    tools = sample_tools(None, "train_eval", rng, k=k)
+    tools = _ensure_tool_absent(tools, case.needed_tool, rng)
+    return Scenario(
+        slice_type="abstention",
+        tools=tools,
+        messages=[{"role": "user", "content": case.prompt}],
+        thought=case.thought,
+        tool_call=None,
+        response=case.response,
+        expected_tool=None,
+    )
 
 
 def strip_fences(text: str) -> str:
@@ -260,41 +858,36 @@ def normalize_prompt(prompt: str) -> str:
     return prompt.strip().casefold()
 
 
-def is_retryable_api_error(exc: APIError) -> bool:
-    if isinstance(exc, APIConnectionError):
-        return True
-    if isinstance(exc, APIStatusError):
-        return exc.status_code in {408, 409, 429} or exc.status_code >= 500
-    return False
+def row_dedup_key(row: dict[str, Any]) -> tuple[str, tuple[str, ...], str]:
+    """Hash key that keeps contrastive pairs with different toolsets."""
+    prompt = row.get("prompt")
+    if not isinstance(prompt, str):
+        prompt = ""
+        for message in row.get("messages") or []:
+            if isinstance(message, dict) and message.get("role") == "user":
+                prompt = str(message.get("content", ""))
+                break
+    tools = row.get("tools") or []
+    tool_names = tuple(
+        sorted(
+            str(tool.get("name", ""))
+            for tool in tools
+            if isinstance(tool, dict)
+        )
+    )
+    return (normalize_prompt(prompt), tool_names, str(row.get("slice_type", "")))
 
 
-def retry_delay_seconds(exc: APIError, retry_number: int) -> float:
-    if isinstance(exc, APIStatusError):
-        retry_after = exc.response.headers.get("retry-after")
-        if retry_after:
-            try:
-                delay = float(retry_after)
-            except ValueError:
-                try:
-                    retry_at = parsedate_to_datetime(retry_after)
-                    if retry_at.tzinfo is None:
-                        retry_at = retry_at.replace(tzinfo=timezone.utc)
-                    delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
-                except (TypeError, ValueError, OverflowError):
-                    delay = 0
-            else:
-                return min(max(delay, 1), MAX_RETRY_SECONDS)
-            if delay > 0:
-                return min(max(delay, 1), MAX_RETRY_SECONDS)
-
-    exponent = min(retry_number - 1, 10)
-    return min(RETRY_BASE_SECONDS * (2 ** exponent), MAX_RETRY_SECONDS)
+def load_existing_keys_from_rows(
+    rows: list[dict[str, Any]],
+) -> set[tuple[str, tuple[str, ...], str]]:
+    return {row_dedup_key(row) for row in rows if isinstance(row, dict)}
 
 
-def load_existing_prompts(path: Path = OUTPUT_FILE) -> set[str]:
-    prompts: set[str] = set()
+def load_existing_keys(path: Path = OUTPUT_FILE) -> set[tuple[str, tuple[str, ...], str]]:
+    keys: set[tuple[str, tuple[str, ...], str]] = set()
     if not path.exists():
-        return prompts
+        return keys
 
     with path.open("r", encoding="utf-8") as f:
         for line_number, line in enumerate(f, start=1):
@@ -305,12 +898,14 @@ def load_existing_prompts(path: Path = OUTPUT_FILE) -> set[str]:
             except json.JSONDecodeError as exc:
                 print(f"[WARN] Skipping malformed JSON in {path} at line {line_number}: {exc}")
                 continue
+            if isinstance(row, dict):
+                keys.add(row_dedup_key(row))
+    return keys
 
-            prompt = row.get("prompt") if isinstance(row, dict) else None
-            if isinstance(prompt, str):
-                prompts.add(normalize_prompt(prompt))
 
-    return prompts
+def load_existing_prompts(path: Path = OUTPUT_FILE) -> set[str]:
+    """v1 helper retained for compatibility."""
+    return {key[0] for key in load_existing_keys(path)}
 
 
 def create_checkpoint(target_valid_rows: int = 1000) -> RecoveryCheckpoint:
@@ -347,7 +942,7 @@ def validate_snapshot(payload: object) -> DatasetSnapshot:
         if not line.strip():
             continue
         try:
-            TrainingRow.model_validate(json.loads(line))
+            validate_dataset_row(json.loads(line))
         except (json.JSONDecodeError, ValidationError) as exc:
             raise ValueError(f"Invalid dataset row at line {line_number}: {exc}") from exc
     return snapshot
@@ -389,7 +984,7 @@ def worker_request(path: str, method: str = "GET", payload: dict | None = None) 
         data=body,
         headers={
             "Authorization": f"Bearer {BACKUP_TOKEN}",
-            "User-Agent": "lfm-distill-generator/1.0",
+            "User-Agent": "lfm-distill-generator/2.0",
             **({"Content-Type": "application/json"} if body is not None else {}),
         },
         method=method,
@@ -457,22 +1052,71 @@ def persist_current_checkpoint() -> bool:
     return False
 
 
-def request_completion(provider: str, seed_instruction: str):
+def is_retryable_api_error(exc: APIError) -> bool:
+    if isinstance(exc, APIConnectionError):
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code in {408, 409, 429} or exc.status_code >= 500
+    return False
+
+
+def retry_delay_seconds(exc: APIError, retry_number: int) -> float:
+    if isinstance(exc, APIStatusError):
+        retry_after = exc.response.headers.get("retry-after")
+        if retry_after:
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    delay = 0
+            else:
+                return min(max(delay, 1), MAX_RETRY_SECONDS)
+            if delay > 0:
+                return min(max(delay, 1), MAX_RETRY_SECONDS)
+
+    exponent = min(retry_number - 1, 10)
+    return min(RETRY_BASE_SECONDS * (2 ** exponent), MAX_RETRY_SECONDS)
+
+
+def _client_for(provider: str) -> OpenAI:
+    settings = PROVIDER_SETTINGS[provider]
+    if not settings["api_key"]:
+        key_name = "OPENROUTER_API_KEY" if provider == "openrouter" else "FREELLMAPI_KEY"
+        raise RuntimeError(f"Missing {key_name}; set it in the environment or .env file")
+    client = CLIENTS.get(provider)
+    if client is None:
+        client = OpenAI(
+            api_key=settings["api_key"],
+            base_url=settings["base_url"],
+            max_retries=0,
+            timeout=60.0,
+        )
+        CLIENTS[provider] = client
+    return client
+
+
+def request_completion(
+    provider: str,
+    messages: list[dict[str, str]],
+    model: str | None = None,
+):
     retry_number = 0
     while True:
         try:
             settings = PROVIDER_SETTINGS[provider]
-            request_options = {
-                "model": settings["model"],
+            request_options: dict[str, Any] = {
+                "model": model if provider == "openrouter" and model else settings["model"],
                 "temperature": 0.7,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": seed_instruction},
-                ],
+                "messages": messages,
             }
             if "extra_body" in settings:
                 request_options["extra_body"] = settings["extra_body"]
-            return CLIENTS[provider].chat.completions.create(**request_options)
+            return _client_for(provider).chat.completions.create(**request_options)
         except APIError as exc:
             if not is_retryable_api_error(exc):
                 raise
@@ -491,27 +1135,114 @@ def request_completion(provider: str, seed_instruction: str):
             time.sleep(delay)
 
 
-def generate_one(seed_instruction: str) -> dict | None:
-    response = None
+def _teacher_completion(messages: list[dict[str, str]], model: str) -> str | None:
     for index, provider in enumerate(PROVIDER_ORDER):
         try:
-            response = request_completion(provider, seed_instruction)
-            break
-        except APIError as exc:
+            response = request_completion(provider, messages, model=model)
+            return response.choices[0].message.content or ""
+        except (APIError, RuntimeError) as exc:
             if index == len(PROVIDER_ORDER) - 1:
-                raise
+                print(f"[WARN] Teacher {model} failed: {exc}")
+                return None
             next_provider = PROVIDER_ORDER[index + 1]
             print(f"[WARN] {provider} API failed: {exc}. Falling back to {next_provider}.")
+    return None
 
-    raw_content = response.choices[0].message.content or ""
-    cleaned = strip_fences(raw_content)
+
+def _teacher_user_message(scenario: Scenario) -> str:
+    transcript = "\n".join(
+        f"{message['role'].upper()}: {message['content']}" for message in scenario.messages
+    )
+    if scenario.expected_tool is None:
+        hint = (
+            "No available tool is appropriate for this step. Use \"tool_call\": null "
+            "and a helpful \"response\"."
+        )
+    else:
+        hint = f"The intended next tool is {scenario.expected_tool}."
+    return (
+        "Create one synthetic training example from the conversation below.\n"
+        "Use only the available tools listed in the system prompt.\n\n"
+        f"Conversation:\n{transcript}\n\n"
+        f"{hint}\n"
+        "Return the next assistant JSON object with exactly three keys: "
+        '"thought", "tool_call", "response".'
+    )
+
+
+def _try_teacher_row(scenario: Scenario, model: str) -> TrainingRowV2 | None:
+    messages = [
+        {"role": "system", "content": render_system_prompt(scenario.tools)},
+        {"role": "user", "content": _teacher_user_message(scenario)},
+    ]
+    raw = _teacher_completion(messages, model)
+    if not raw:
+        return None
+    try:
+        parsed = parse_and_validate_assistant_json(raw, scenario.tools)
+    except ValueError as exc:
+        print(f"[SKIP] Invalid teacher output: {exc}")
+        return None
+
+    tool_call = parsed["tool_call"]
+    predicted = tool_call["name"] if isinstance(tool_call, dict) else None
+    if predicted != scenario.expected_tool:
+        print(
+            f"[SKIP] Teacher chose {predicted!r}, expected {scenario.expected_tool!r}."
+        )
+        return None
 
     try:
-        parsed = json.loads(cleaned)
-        validated = TrainingRow.model_validate(parsed)
-        return validated.model_dump()
-    except (json.JSONDecodeError, ValidationError) as exc:
-        print(f"[SKIP] Invalid teacher output: {exc}")
+        return TrainingRowV2(
+            slice_type=scenario.slice_type,
+            tools=[tool.model_dump() for tool in scenario.tools],
+            messages=scenario.messages,
+            prompt=scenario.messages[0]["content"],
+            thought=parsed["thought"],
+            tool_call=tool_call,
+            response=parsed["response"],
+            teacher_model=model,
+        )
+    except ValidationError as exc:
+        print(f"[SKIP] Teacher row failed validation: {exc}")
+        return None
+
+
+def _template_row(scenario: Scenario) -> TrainingRowV2:
+    return TrainingRowV2(
+        slice_type=scenario.slice_type,
+        tools=[tool.model_dump() for tool in scenario.tools],
+        messages=scenario.messages,
+        prompt=scenario.messages[0]["content"],
+        thought=scenario.thought,
+        tool_call=scenario.tool_call,
+        response=scenario.response,
+        teacher_model="template",
+    )
+
+
+def generate_one(seed_instruction: str) -> dict | None:
+    """Generate one v2 row, rotating slices and teachers.
+
+    The teacher is asked first; a deterministic template fallback guarantees a
+    valid row when the teacher is unavailable or violates the contract.
+    """
+    global _scenario_counter
+    slice_type = next_slice_type()
+    rng = random.Random(f"{seed_instruction}|{slice_type}|{_scenario_counter}")
+    _scenario_counter += 1
+    scenario = build_scenario(slice_type, rng)
+
+    if not TEMPLATE_ONLY:
+        teacher_model = next_teacher_model()
+        row = _try_teacher_row(scenario, teacher_model)
+        if row is not None:
+            return row.model_dump()
+
+    try:
+        return _template_row(scenario).model_dump()
+    except ValidationError as exc:
+        print(f"[SKIP] Template row failed validation: {exc}")
         return None
 
 
@@ -538,7 +1269,8 @@ def main(
     saved = checkpoint.saved
     attempts = checkpoint.attempts
     max_attempts = target_valid_rows * 4
-    existing_prompts = load_existing_prompts(OUTPUT_FILE)
+    existing_keys = load_existing_keys(OUTPUT_FILE)
+    set_generation_position(len(existing_keys))
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     with DATASET_LOCK:
         CURRENT_CHECKPOINT = checkpoint
@@ -563,9 +1295,9 @@ def main(
                 continue
 
             if row is not None:
-                normalized_prompt = normalize_prompt(row["prompt"])
-                if normalized_prompt in existing_prompts:
-                    print(f"[SKIP] Duplicate prompt: {row['prompt']}")
+                key = row_dedup_key(row)
+                if key in existing_keys:
+                    print(f"[SKIP] Duplicate row for prompt: {row.get('prompt')}")
                     time.sleep(1.5)
                     continue
 
@@ -579,9 +1311,11 @@ def main(
                         }
                     )
                     CURRENT_CHECKPOINT = checkpoint
-                existing_prompts.add(normalized_prompt)
+                existing_keys.add(key)
                 saved += 1
-                print(f"[SAVED {saved}/{target_valid_rows}] -> {row['tool_call']['name']}")
+                tool_call = row.get("tool_call")
+                label = tool_call.get("name") if isinstance(tool_call, dict) else "null"
+                print(f"[SAVED {saved}/{target_valid_rows}] -> {label}")
                 update_generation_status(checkpoint=checkpoint)
                 persist_current_checkpoint()
 

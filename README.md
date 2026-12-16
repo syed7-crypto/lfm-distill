@@ -47,6 +47,42 @@ held-out split (`eval.jsonl`):
   `max_seq_length=1024`, 3 epochs, cosine LR `2e-4`, effective batch size 16)
   on a T4 GPU, merged and quantized to `Q4_K_M` GGUF (~731 MB).
 
+## v2 Pipeline (Dynamic Schemas, Multi-Turn & Abstention)
+
+v2 keeps the v1 dataset/checkpoint files intact and writes new data to
+`dataset_v2.jsonl`. Assistant outputs now contain three keys:
+`"thought"`, `"tool_call"` (or `null`), and `"response"` (or `null`).
+The system prompt is rendered per row from the tool definitions in
+`tools_catalog.py`, which defines 20 `train_eval` tools plus 6
+`unseen_holdout` tools used only for zero-shot evaluation.
+
+1. **Generate v2 data** (defaults to `dataset_v2.jsonl`; set
+   `OPENROUTER_MODELS=model-a,model-b` to rotate teachers):
+
+   ```sh
+   python generate_data.py
+   ```
+
+2. **Prepare splits** (`train_v2.jsonl`, `eval_v2_known.jsonl`,
+   `eval_v2_unseen.jsonl`). Pass `--v1` to reproduce the legacy split from
+   `dataset.jsonl`:
+
+   ```sh
+   python prepare_dataset.py
+   ```
+
+3. **Benchmark v2** on known tools and unseen zero-shot tools:
+
+   ```sh
+   python benchmark.py --eval-file eval_v2_known.jsonl --tag "Distilled v2 known" --out bench_v2_known.json
+   python benchmark.py --eval-file eval_v2_unseen.jsonl --tag "Distilled v2 unseen" --out bench_v2_unseen.json
+   python benchmark.py --compare bench_v2_known.json bench_v2_unseen.json
+   ```
+
+   Reports include `valid_json_pct`, `valid_schema_pct`, `tool_accuracy_pct`,
+   `full_args_valid_pct`, `abstention_accuracy_pct`, `multi_turn_accuracy_pct`,
+   and `per_tool_accuracy_pct`.
+
 ## Prepare, Benchmark & Run Locally
 
 1. **Create the stratified 900/100 train/eval split** from `dataset.jsonl`:
