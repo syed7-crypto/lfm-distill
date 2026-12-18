@@ -74,7 +74,7 @@ def parse_and_validate_assistant_json(
     text = raw.strip()
     if not text:
         raise ValueError("assistant output is empty")
-    if "```" in text:
+    if text.startswith("```") or text.endswith("```"):
         raise ValueError("markdown fences are not allowed")
 
     try:

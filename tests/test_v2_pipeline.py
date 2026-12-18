@@ -1548,3 +1548,16 @@ def test_benchmark_handles_legacy_v1_rows() -> None:
     res = benchmark.evaluate_output(legacy_output, row)
     assert res["valid_json"] and res["valid_schema"] and res["tool_match"]
     assert res["full_args_valid"] and res["arg_keys_match"]
+
+
+def test_parse_and_validate_allows_inner_code_fences() -> None:
+    tools = make_tools("read_file", "edit_file", "search_code", "run_tests")
+    body = json.dumps(
+        {
+            "thought": "Explain the snippet directly without calling a tool.",
+            "tool_call": None,
+            "response": "Use this fix:\n```python\nreturn a + b\n```",
+        }
+    )
+    parsed = parse_and_validate_assistant_json(body, tools)
+    assert "```python" in parsed["response"]

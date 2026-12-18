@@ -70,19 +70,52 @@ def format_chatml(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _first_user_prompt(row: dict[str, Any]) -> str:
+    for message in row.get("messages") or []:
+        if isinstance(message, dict) and message.get("role") == "user":
+            return str(message.get("content", "")).strip()
+    return str(row.get("prompt", "")).strip()
+
+
 def stratified_split(
     rows: list[dict[str, Any]],
     seed: int = SEED,
     eval_ratio: float = EVAL_RATIO,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deterministic 90/10 split stratified by (slice_type, tool name or None)."""
+    """Deterministic split stratified by (slice_type, tool), keeping shared-prompt groups intact."""
     rng = random.Random(seed)
-    groups: dict[tuple[str, str | None], list[dict[str, Any]]] = defaultdict(list)
-    for row in rows:
-        groups[(str(row.get("slice_type", "")), row_tool_name(row))].append(row)
-
     train_rows: list[dict[str, Any]] = []
     eval_rows: list[dict[str, Any]] = []
+
+    by_prompt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_prompt[_first_user_prompt(row).casefold()].append(row)
+
+    multi_row_groups: list[list[dict[str, Any]]] = []
+    single_rows: list[dict[str, Any]] = []
+    for prompt_key in sorted(by_prompt):
+        grp = by_prompt[prompt_key]
+        if len(grp) > 1:
+            multi_row_groups.append(grp)
+        else:
+            single_rows.append(grp[0])
+
+    # Keep contrastive pairs (and any multi-row prompt clusters) in the same split.
+    rng.shuffle(multi_row_groups)
+    if len(multi_row_groups) <= 1:
+        for grp in multi_row_groups:
+            train_rows.extend(grp)
+    else:
+        n_eval_groups = min(len(multi_row_groups) - 1, max(1, round(len(multi_row_groups) * eval_ratio)))
+        for grp in multi_row_groups[:n_eval_groups]:
+            eval_rows.extend(grp)
+        for grp in multi_row_groups[n_eval_groups:]:
+            train_rows.extend(grp)
+
+    groups: dict[tuple[str, str | None], list[dict[str, Any]]] = defaultdict(list)
+    for row in single_rows:
+        groups[(str(row.get("slice_type", "")), row_tool_name(row))].append(row)
+
     for key in sorted(groups, key=lambda item: (item[0], item[1] or "")):
         group = list(groups[key])
         rng.shuffle(group)

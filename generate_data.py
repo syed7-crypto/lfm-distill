@@ -1226,6 +1226,15 @@ def build_scenario(
     )
 
 
+def strip_outer_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return text
+
+
 def strip_fences(text: str) -> str:
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -1767,10 +1776,10 @@ def _parse_teacher_scenario_output(
     raw: str,
     scenario: Scenario,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    text = raw.strip()
+    text = strip_outer_fences(raw)
     if not text:
         raise ValueError("teacher output is empty")
-    if "```" in text:
+    if text.startswith("```") or text.endswith("```"):
         raise ValueError("markdown fences are not allowed")
     try:
         parsed = json.loads(text)
