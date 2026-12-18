@@ -1561,3 +1561,16 @@ def test_parse_and_validate_allows_inner_code_fences() -> None:
     )
     parsed = parse_and_validate_assistant_json(body, tools)
     assert "```python" in parsed["response"]
+
+    def test_benchmark_scores_legacy_2key_tool_match_on_v2_row() -> None:
+    tool_row = make_row()
+    legacy_v1_out = json.dumps(
+        {
+            "thought": "Read the file first.",
+            "tool_call": {"name": "read_file", "arguments": {"path": "src/app.py"}},
+        }
+    )
+    res = benchmark.evaluate_output(legacy_v1_out, tool_row)
+    assert res["valid_json"] and not res["valid_schema"]
+    assert res["tool_match"] and res["full_args_valid"] and res["arg_keys_match"]
+    assert "missing response" in res["error"]

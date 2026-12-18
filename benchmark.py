@@ -115,12 +115,20 @@ def evaluate_output(raw: str, row: dict[str, Any]) -> dict[str, Any]:
     thought = parsed.get("thought")
     tool_call = parsed.get("tool_call")
     response = parsed.get("response")
+    schema_error: str | None = None
+    is_legacy_2key = (
+        is_v2
+        and set(parsed) == {"thought", "tool_call"}
+        and isinstance(tool_call, dict)
+    )
 
     if is_v2:
         if set(parsed) != {"thought", "tool_call", "response"}:
-            result["error"] = "schema_mismatch: expected thought/tool_call/response"
-            return result
-        if tool_call is None:
+            if not is_legacy_2key:
+                result["error"] = "schema_mismatch: expected thought/tool_call/response"
+                return result
+            schema_error = "schema_mismatch: legacy 2-key output (missing response)"
+        elif tool_call is None:
             if not isinstance(response, str) or not response.strip():
                 result["error"] = "schema_mismatch: response required when tool_call is null"
                 return result
@@ -154,7 +162,7 @@ def evaluate_output(raw: str, row: dict[str, Any]) -> dict[str, Any]:
         name = None
         arguments = None
 
-    result["valid_schema"] = True
+    result["valid_schema"] = schema_error is None
     result["tool_match"] = result["pred_tool"] == expected_tool
 
     if name is None:
@@ -180,6 +188,8 @@ def evaluate_output(raw: str, row: dict[str, Any]) -> dict[str, Any]:
 
     if not result["tool_match"] and result["error"] is None:
         result["error"] = f"wrong_tool: got {result['pred_tool']}, expected {expected_tool}"
+    if result["error"] is None and schema_error is not None:
+        result["error"] = schema_error
 
     return result
 
