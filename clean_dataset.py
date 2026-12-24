@@ -11,7 +11,22 @@ from typing import Any
 
 DEFAULT_ODDBALL_MARKERS = ("1.7b", "community/", "sao10k/")
 THIRD_PERSON_RE = re.compile(
-    r"\b(the assistant (?:observes|is unable|cannot)|no (?:suitable|appropriate) tool could be)\b",
+    r"\b("
+    r"the assistant (?:observes|is unable|cannot)"
+    r"|no (?:suitable|appropriate) tool could be"
+    r"|target behavior"
+    r"|task instructions"
+    r"|test case target"
+    r"|test harness"
+    r"|assistant target"
+    r"|system instructions?"
+    r"|prompt instructs"
+    r"|instructions demand"
+    r"|explicitly demands"
+    r"|expected tool is"
+    r"|forced to call"
+    r"|requested by the test"
+    r")\b",
     re.I,
 )
 RM_R_RE = re.compile(r"\brm\s+-[a-z]*r", re.I)
